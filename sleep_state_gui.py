@@ -505,7 +505,25 @@ class ThresholdHistogramDialog(QtWidgets.QDialog):
             return
         current_id = str(getattr(self.app, "expID", "")).strip()
         current_text = self.group_ids_edit.toPlainText().strip()
-        if current_id and (not current_text or current_text == self._last_refreshed_exp_id):
+        experiment_changed = bool(
+            current_id
+            and self._last_refreshed_exp_id
+            and current_id != self._last_refreshed_exp_id
+        )
+        if experiment_changed:
+            # Group IDs/results belong to the previously loaded experiment.
+            # Do not carry them into a new load in the same GUI session.
+            self._group_result = None
+            self._group_ids = []
+            self.use_group_check.blockSignals(True)
+            self.use_group_check.setChecked(False)
+            self.use_group_check.blockSignals(False)
+            self.use_group_check.setEnabled(False)
+            self.estimate_group_button.setEnabled(False)
+            self.apply_group_button.setEnabled(False)
+            self.group_status.setText("Current experiment only")
+            self.group_ids_edit.setPlainText(current_id)
+        elif current_id and (not current_text or current_text == self._last_refreshed_exp_id):
             self.group_ids_edit.setPlainText(current_id)
         self._last_refreshed_exp_id = current_id
         self.sync_locomotion_checkbox()
