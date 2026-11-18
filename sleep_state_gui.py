@@ -2046,6 +2046,14 @@ class VideoAnalysisApp(QMainWindow):
 
         return (delta_low, delta_high), (theta_low, theta_high), float(low_freq_max)
 
+    def _reset_band_entries_to_defaults(self):
+        """Reset fresh sleep scoring to the canonical spectral-band defaults."""
+        self.deltaBandLowEdit.setText(f"{DEFAULT_DELTA_BAND[0]:.1f}")
+        self.deltaBandHighEdit.setText(f"{DEFAULT_DELTA_BAND[1]:.1f}")
+        self.thetaBandLowEdit.setText(f"{DEFAULT_THETA_BAND[0]:.1f}")
+        self.thetaBandHighEdit.setText(f"{DEFAULT_THETA_BAND[1]:.1f}")
+        self.lowFreqMaxEdit.setText(f"{DEFAULT_LOW_FREQ_MAX_HZ:.1f}")
+
     def _parse_classification_rule_entries(self):
         try:
             locomotion_threshold = float(self.locomotionThresholdEdit.text())
@@ -2137,6 +2145,10 @@ class VideoAnalysisApp(QMainWindow):
             QMessageBox.critical(self, "Path Error", f"Error resolving paths:\n{e}")
             return
 
+        # A fresh run must not inherit spectral-band metadata loaded from an
+        # older sleep_state file. Deliberate changes to an existing recording
+        # remain available through the separate Rescore action.
+        self._reset_band_entries_to_defaults()
         bands = self._parse_band_entries()
         if bands is None:
             return
