@@ -911,9 +911,11 @@ class NREMPupilCreationDialog(QtWidgets.QDialog):
 class NREMPupilReviewDialog(QtWidgets.QDialog):
     FILTERS = [
         ("All pupil substates", "all"),
-        ("Small pupil NREM", 0),
-        ("Medium pupil NREM", 1),
-        ("Big pupil NREM", 2),
+        ("Extra-small pupil NREM", 0),
+        ("Small pupil NREM", 1),
+        ("Medium pupil NREM", 2),
+        ("Big pupil NREM", 3),
+        ("Extra-big pupil NREM", 4),
         ("NREM without valid pupil", "missing"),
     ]
 
@@ -1041,11 +1043,13 @@ class NREMPupilReviewDialog(QtWidgets.QDialog):
 
 class NREMPupilDistributionDialog(QtWidgets.QDialog):
     CATEGORY_LABELS = {
-        0: "small pupil NREM",
-        1: "medium pupil NREM",
-        2: "big pupil NREM",
+        0: "extra-small pupil NREM",
+        1: "small pupil NREM",
+        2: "medium pupil NREM",
+        3: "big pupil NREM",
+        4: "extra-big pupil NREM",
     }
-    CATEGORY_COLORS = {0: "tab:blue", 1: "tab:orange", 2: "tab:red"}
+    CATEGORY_COLORS = {0: "#355CDE", 1: "#4EA5D9", 2: "#F0A202", 3: "#E56B1F", 4: "#C62828"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1064,7 +1068,7 @@ class NREMPupilDistributionDialog(QtWidgets.QDialog):
         self.figure.clear()
         analysis = self.app._saved_nrem_pupil_analysis()
         values = np.asarray(analysis["nrem_diameters"], dtype=float)
-        quartiles = np.asarray(analysis["quartiles"], dtype=float)
+        sextiles = np.asarray(analysis["sextiles"], dtype=float)
         categories = np.asarray(analysis["nrem_categories"], dtype=np.int8)
         counts = analysis["counts"]
         if values.size == 0:
@@ -1077,13 +1081,13 @@ class NREMPupilDistributionDialog(QtWidgets.QDialog):
 
         self.summary.setText(
             f"{values.size} valid NREM pupil frames. "
-            f"Small: {counts[0]} | Medium: {counts[1]} | Big: {counts[2]}\n"
-            f"Q1={quartiles[0]:.3f}, median={quartiles[1]:.3f}, Q3={quartiles[2]:.3f}"
+            f"Extra-small: {counts[0]} | Small: {counts[1]} | Medium: {counts[2]} | Big: {counts[3]} | Extra-big: {counts[4]}\n"
+            "Sextiles: " + ", ".join(f"S{i + 1}={value:.3f}" for i, value in enumerate(sextiles))
         )
         ax = self.figure.subplots(1, 1)
         bins = max(12, min(80, int(np.sqrt(values.size) * 2)))
         edges = np.histogram_bin_edges(values, bins=bins)
-        for category in (0, 1, 2):
+        for category in range(5):
             category_values = values[categories == category]
             if category_values.size:
                 ax.hist(
@@ -1095,7 +1099,7 @@ class NREMPupilDistributionDialog(QtWidgets.QDialog):
                     linewidth=0.4,
                     label=f"{self.CATEGORY_LABELS[category]} (n={category_values.size})",
                 )
-        for value, label in zip(quartiles, ("Q1", "Median", "Q3")):
+        for value, label in zip(sextiles, ("S1", "S2", "S3", "S4", "S5", "S6")):
             ax.axvline(value, color="k", linestyle="--", linewidth=1.2, label=f"{label}={value:.3f}")
         ax.set_xlabel("Pupil diameter")
         ax.set_ylabel("Count")
@@ -1163,7 +1167,7 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
             analysis = self.app._compute_nrem_pupil_analysis(self.app.loaded_sleep_state)
         values = np.asarray(analysis["nrem_diameters"], dtype=float)
         categories = np.asarray(analysis["nrem_categories"], dtype=np.int8)
-        quartiles = np.asarray(analysis["quartiles"], dtype=float)
+        sextiles = np.asarray(analysis["sextiles"], dtype=float)
         ax = self.figure.subplots(1, 1)
         if values.size == 0:
             ax.text(0.5, 0.5, "No valid NREM pupil data", ha="center", va="center")
@@ -1171,7 +1175,7 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
         else:
             bins = max(12, min(80, int(np.sqrt(values.size) * 2)))
             edges = np.histogram_bin_edges(values, bins=bins)
-            for category in (0, 1, 2):
+            for category in range(5):
                 category_values = values[categories == category]
                 if category_values.size:
                     ax.hist(
@@ -1183,7 +1187,7 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
                         linewidth=0.4,
                         label=f"{NREMPupilDistributionDialog.CATEGORY_LABELS[category]} (n={category_values.size})",
                     )
-            for value, label in zip(quartiles, ("Q1", "Median", "Q3")):
+            for value, label in zip(sextiles, ("S1", "S2", "S3", "S4", "S5", "S6")):
                 ax.axvline(value, color="k", linestyle="--", linewidth=1.2, label=f"{label}={value:.3f}")
             ax.set_xlabel("Pupil diameter")
             ax.set_ylabel("Count")
@@ -2081,7 +2085,7 @@ class VideoAnalysisApp(QMainWindow):
         self.state_10hz_t = np.asarray(sleep_state['state_10hz_t'], dtype=float)
         self.pupil_nrem_diameter = np.asarray(sleep_state.get('pupil_nrem_diameter', []), dtype=float)
         self.pupil_nrem_category = np.asarray(sleep_state.get('pupil_nrem_category', []), dtype=np.int8)
-        self.pupil_nrem_quartiles = np.asarray(sleep_state.get('pupil_nrem_quartiles', []), dtype=float)
+        self.pupil_nrem_sextiles = np.asarray(sleep_state.get('pupil_nrem_sextiles', []), dtype=float)
         self.pupil_nrem_scoring_created = bool(
             sleep_state.get(
                 'pupil_nrem_scoring_created',
@@ -3534,9 +3538,9 @@ class VideoAnalysisApp(QMainWindow):
             pupil_analysis = self._compute_nrem_pupil_analysis(sleep_state)
             sleep_state["pupil_nrem_diameter"] = pupil_analysis["diameter"]
             sleep_state["pupil_nrem_category"] = pupil_analysis["category"]
-            sleep_state["pupil_nrem_quartiles"] = pupil_analysis["quartiles"]
+            sleep_state["pupil_nrem_sextiles"] = pupil_analysis["sextiles"]
             sleep_state["pupil_nrem_category_labels"] = dict(NREMPupilDistributionDialog.CATEGORY_LABELS)
-            sleep_state["pupil_nrem_analysis_version"] = 1
+            sleep_state["pupil_nrem_analysis_version"] = 2
 
         if self.epoch_features_data is not None:
             sleep_state["epoch_features"] = {
@@ -3771,20 +3775,22 @@ class VideoAnalysisApp(QMainWindow):
         nrem_diameters = diameter[nrem_mask]
         category = np.full(eye_times.size, -1, dtype=np.int8)
         if nrem_diameters.size:
-            quartiles = np.percentile(nrem_diameters, [25, 50, 75]).astype(float)
-            category[nrem_mask & (diameter <= quartiles[0])] = 0
-            category[nrem_mask & (diameter > quartiles[0]) & (diameter < quartiles[2])] = 1
-            category[nrem_mask & (diameter >= quartiles[2])] = 2
+            sextiles = np.percentile(nrem_diameters, [100 / 6, 200 / 6, 300 / 6, 400 / 6, 500 / 6]).astype(float)
+            category[nrem_mask & (diameter <= sextiles[0])] = 0
+            category[nrem_mask & (diameter > sextiles[0]) & (diameter <= sextiles[1])] = 1
+            category[nrem_mask & (diameter > sextiles[1]) & (diameter <= sextiles[3])] = 2
+            category[nrem_mask & (diameter > sextiles[3]) & (diameter <= sextiles[4])] = 3
+            category[nrem_mask & (diameter > sextiles[4])] = 4
             nrem_categories = category[nrem_mask]
-            counts = [int(np.count_nonzero(nrem_categories == value)) for value in (0, 1, 2)]
+            counts = [int(np.count_nonzero(nrem_categories == value)) for value in range(5)]
         else:
-            quartiles = np.full(3, np.nan, dtype=float)
+            sextiles = np.full(5, np.nan, dtype=float)
             nrem_categories = np.array([], dtype=np.int8)
-            counts = [0, 0, 0]
+            counts = [0, 0, 0, 0, 0]
         return {
             "diameter": diameter,
             "category": category,
-            "quartiles": quartiles,
+            "sextiles": sextiles,
             "nrem_diameters": nrem_diameters,
             "nrem_categories": nrem_categories,
             "counts": counts,
@@ -3858,7 +3864,7 @@ class VideoAnalysisApp(QMainWindow):
 
     def _saved_nrem_pupil_analysis(self, include_state=False):
         if not self.loaded or not isinstance(self.loaded_sleep_state, dict) or not self.pupil_nrem_scoring_created:
-            empty = {"nrem_diameters": np.array([]), "nrem_categories": np.array([], dtype=np.int8), "quartiles": np.full(3, np.nan), "counts": [0, 0, 0], "category": np.array([], dtype=np.int8), "state_at_eye": np.array([], dtype=int)}
+            empty = {"nrem_diameters": np.array([]), "nrem_categories": np.array([], dtype=np.int8), "sextiles": np.full(5, np.nan), "counts": [0, 0, 0, 0, 0], "category": np.array([], dtype=np.int8), "state_at_eye": np.array([], dtype=int)}
             return empty
         result = self._compute_nrem_pupil_analysis(self.loaded_sleep_state)
         return result
@@ -3888,16 +3894,6 @@ class VideoAnalysisApp(QMainWindow):
         if not self.loaded or not self.pupil_nrem_scoring_created:
             QMessageBox.warning(self, "Review NREM pupil substates", "Create NREM pupil scoring before reviewing substates.")
             return
-        if self._state_dirty:
-            reply = QMessageBox.question(
-                self,
-                "Save scoring first",
-                "Pupil or sleep-state changes have not been saved. Save scoring before reviewing substates?",
-                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Save,
-            )
-            if reply != QMessageBox.StandardButton.Save or not self.saveSleepScoring():
-                return
         if self._nrem_pupil_review_dialog is None:
             self._nrem_pupil_review_dialog = NREMPupilReviewDialog(self)
         self._nrem_pupil_review_dialog.refresh()
