@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QLabel, QPushButton, QLineEdit, QSlider, QMessageBox, QSizePolicy,
     QCheckBox, QRadioButton, QButtonGroup, QProgressBar, QDoubleSpinBox,
     QInputDialog, QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea,
+    QComboBox,
 )
 from PyQt6.QtCore import Qt, QTimer
 
@@ -848,6 +849,178 @@ class ThresholdHistogramDialog(QtWidgets.QDialog):
 
 
 
+class NREMPupilCreationDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.app = parent
+        self.setWindowTitle("Create NREM pupil scoring")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Create scoring")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def refresh(self):
+        summary = self.app._pupil_quality_summary()
+        self.summary.setText(
+            f"Eye frames: {summary['total_frames']}\n"
+            f"Valid left pupil: {summary['left_valid']} ({summary['left_percent']:.1f}%)\n"
+            f"Valid right pupil: {summary['right_valid']} ({summary['right_percent']:.1f}%)\n"
+            f"At least one valid eye: {summary['any_valid']} ({summary['any_percent']:.1f}%)\n"
+            f"NREM frames: {summary['nrem_frames']}\n"
+            f"Valid NREM pupil frames: {summary['nrem_valid']} ({summary['nrem_percent']:.1f}%)\n"
+            f"NREM frames without valid pupil: {summary['nrem_missing']}"
+        )
+        if summary["nrem_valid"] == 0:
+            self.summary.setText(
+                self.summary.text()
+                + "\n\nWarning: no valid NREM pupil frames were detected."
+            )
+        elif summary["any_percent"] < 10.0:
+            self.summary.setText(
+                self.summary.text()
+                + "\n\nWarning: pupil detection is very sparse for this ExpID."
+            )
+
+
+class NREMPupilReviewDialog(QtWidgets.QDialog):
+    FILTERS = [
+        ("All pupil substates", "all"),
+        ("Small pupil NREM", 0),
+        ("Medium pupil NREM", 1),
+        ("Big pupil NREM", 2),
+        ("NREM without valid pupil", "missing"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.app = parent
+        self.setWindowTitle("Review NREM pupil substates")
+        self.setMinimumSize(900, 620)
+        self.bouts = []
+        self.bout_index = 0
+        layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Review:"))
+        self.filter_combo = QComboBox()
+        for label, value in self.FILTERS:
+            self.filter_combo.addItem(label, value)
+        self.filter_combo.currentIndexChanged.connect(self.refresh)
+        controls.addWidget(self.filter_combo)
+        self.previous_button = QPushButton("Previous")
+        self.previous_button.clicked.connect(self.previous_bout)
+        controls.addWidget(self.previous_button)
+        self.next_button = QPushButton("Next")
+        self.next_button.clicked.connect(self.next_bout)
+        controls.addWidget(self.next_button)
+        self.bout_label = QLabel()
+        controls.addWidget(self.bout_label)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+        self.figure = Figure(figsize=(9, 6))
+        self.canvas = FigureCanvas(self.figure)
+        layout.addWidget(self.canvas)
+
+    def _selected_mask(self, analysis):
+        category = np.asarray(analysis["category"], dtype=np.int8)
+        state = np.asarray(analysis["state_at_eye"], dtype=int)
+        selected = self.filter_combo.currentData()
+        if selected == "all":
+            return (category >= 0) | ((state == STATE_NREM) & (category == -1))
+        if selected == "missing":
+            return (state == STATE_NREM) & (category == -1)
+        return category == int(selected)
+
+    @staticmethod
+    def _find_bouts(mask, times):
+        indices = np.flatnonzero(mask)
+        if indices.size == 0:
+            return []
+        finite_times = np.asarray(times, dtype=float)
+        diffs = np.diff(finite_times[indices])
+        positive = diffs[np.isfinite(diffs) & (diffs > 0)]
+        gap_limit = max(float(np.nanmedian(positive) * 2.5), 0.5) if positive.size else 0.5
+        split = np.flatnonzero((~np.isfinite(diffs)) | (diffs > gap_limit)) + 1
+        groups = np.split(indices, split)
+        return [(int(group[0]), int(group[-1])) for group in groups if group.size]
+
+    def refresh(self):
+        self.figure.clear()
+        if not self.app.pupil_nrem_scoring_created:
+            self.bout_label.setText("Create NREM pupil scoring first")
+            self.canvas.draw()
+            return
+        analysis = self.app._saved_nrem_pupil_analysis(include_state=True)
+        eye_times = np.asarray(self.app.eye_frame_times, dtype=float)
+        mask = self._selected_mask(analysis)
+        self.bouts = self._find_bouts(mask, eye_times)
+        if self.bouts:
+            self.bout_index = min(self.bout_index, len(self.bouts) - 1)
+        else:
+            self.bout_index = 0
+        self.previous_button.setEnabled(bool(self.bouts))
+        self.next_button.setEnabled(bool(self.bouts))
+        if not self.bouts:
+            self.bout_label.setText("No matching bouts")
+        else:
+            self.bout_label.setText(f"Bout {self.bout_index + 1} of {len(self.bouts)}")
+
+        axes = self.figure.subplots(2, 1, sharex=True, height_ratios=[1, 1])
+        state_ax, pupil_ax = axes
+        state = self.app.loaded_sleep_state
+        state_t = np.asarray(state.get("state_10hz_t", []), dtype=float)
+        state_values = np.asarray(state.get("state_10hz", []), dtype=int)
+        if state_t.size and state_values.size:
+            n = min(state_t.size, state_values.size)
+            state_ax.step(state_t[:n], state_values[:n], where="post", color="0.25")
+        state_ax.set_ylabel("Sleep state")
+        state_ax.set_yticks([-1, 0, 1, 2, 3])
+        state_ax.set_yticklabels(["unassigned", "active wake", "quiet wake", "NREM", "REM"])
+        state_ax.grid(True, linestyle=":", alpha=0.35)
+
+        category = np.asarray(analysis["category"], dtype=np.int8)
+        state_at_eye = np.asarray(analysis["state_at_eye"], dtype=int)
+        display = np.full(category.size, np.nan, dtype=float)
+        display[category >= 0] = category[category >= 0]
+        missing = (state_at_eye == STATE_NREM) & (category == -1)
+        display[missing] = 3
+        pupil_ax.step(eye_times, display, where="post", color="tab:purple", linewidth=1.2)
+        pupil_ax.set_ylabel("Pupil NREM")
+        pupil_ax.set_yticks([0, 1, 2, 3])
+        pupil_ax.set_yticklabels(["small", "medium", "big", "missing"])
+        pupil_ax.set_xlabel("Time (s)")
+        pupil_ax.grid(True, linestyle=":", alpha=0.35)
+        if self.bouts:
+            start_idx, end_idx = self.bouts[self.bout_index]
+            start = float(eye_times[start_idx])
+            end = float(eye_times[end_idx])
+            if end <= start:
+                end = start + 0.1
+            for ax in axes:
+                ax.axvspan(start, end, color="gold", alpha=0.25)
+            self.app._move_cursor_to_time(start)
+            state_ax.set_xlim(max(0.0, start - 10.0), end + 10.0)
+        self.figure.tight_layout(pad=1.0)
+        self.canvas.draw()
+
+    def previous_bout(self):
+        if self.bouts:
+            self.bout_index = (self.bout_index - 1) % len(self.bouts)
+            self.refresh()
+
+    def next_bout(self):
+        if self.bouts:
+            self.bout_index = (self.bout_index + 1) % len(self.bouts)
+            self.refresh()
+
+
 class NREMPupilDistributionDialog(QtWidgets.QDialog):
     CATEGORY_LABELS = {
         0: "small pupil NREM",
@@ -913,6 +1086,95 @@ class NREMPupilDistributionDialog(QtWidgets.QDialog):
         ax.legend(fontsize=8, frameon=False)
         self.figure.tight_layout(pad=1.0)
         self.canvas.draw()
+
+class NREMPupilScoringDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.app = parent
+        self.setWindowTitle("NREM pupil scoring")
+        self.setMinimumSize(820, 720)
+        layout = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.figure = Figure(figsize=(8, 5))
+        self.canvas = FigureCanvas(self.figure)
+        layout.addWidget(self.canvas)
+        controls = QHBoxLayout()
+        self.create_button = QPushButton()
+        self.create_button.clicked.connect(self._create_clicked)
+        controls.addWidget(self.create_button)
+        self.review_button = QPushButton("Review NREM pupil substates")
+        self.review_button.clicked.connect(self._review_clicked)
+        controls.addWidget(self.review_button)
+        self.close_button = QPushButton("Close")
+        self.close_button.clicked.connect(self.close)
+        controls.addWidget(self.close_button)
+        layout.addLayout(controls)
+
+    def _create_clicked(self):
+        if self.app._create_nrem_pupil_scoring():
+            self.refresh()
+
+    def _review_clicked(self):
+        self.app.show_nrem_pupil_review_dialog()
+
+    def refresh(self):
+        summary = self.app._pupil_quality_summary()
+        created = bool(self.app.pupil_nrem_scoring_created)
+        self.create_button.setText("Recreate NREM pupil scoring" if created else "Create NREM pupil scoring")
+        self.review_button.setEnabled(created)
+        self.summary.setText(
+            f"Eye frames: {summary['total_frames']} | "
+            f"Valid left: {summary['left_valid']} ({summary['left_percent']:.1f}%) | "
+            f"Valid right: {summary['right_valid']} ({summary['right_percent']:.1f}%) | "
+            f"At least one eye: {summary['any_valid']} ({summary['any_percent']:.1f}%)\n"
+            f"NREM frames: {summary['nrem_frames']} | "
+            f"Valid NREM pupil: {summary['nrem_valid']} ({summary['nrem_percent']:.1f}%) | "
+            f"NREM without pupil: {summary['nrem_missing']}"
+        )
+        if summary["nrem_valid"] == 0:
+            self.summary.setText(self.summary.text() + "\n\nWarning: no valid NREM pupil frames were detected.")
+        elif summary["any_percent"] < 10.0:
+            self.summary.setText(self.summary.text() + "\n\nWarning: pupil detection is very sparse for this ExpID.")
+
+        self.figure.clear()
+        if created:
+            analysis = self.app._saved_nrem_pupil_analysis()
+        else:
+            analysis = self.app._compute_nrem_pupil_analysis(self.app.loaded_sleep_state)
+        values = np.asarray(analysis["nrem_diameters"], dtype=float)
+        categories = np.asarray(analysis["nrem_categories"], dtype=np.int8)
+        quartiles = np.asarray(analysis["quartiles"], dtype=float)
+        ax = self.figure.subplots(1, 1)
+        if values.size == 0:
+            ax.text(0.5, 0.5, "No valid NREM pupil data", ha="center", va="center")
+            ax.set_axis_off()
+        else:
+            bins = max(12, min(80, int(np.sqrt(values.size) * 2)))
+            edges = np.histogram_bin_edges(values, bins=bins)
+            for category in (0, 1, 2):
+                category_values = values[categories == category]
+                if category_values.size:
+                    ax.hist(
+                        category_values,
+                        bins=edges,
+                        color=NREMPupilDistributionDialog.CATEGORY_COLORS[category],
+                        alpha=0.65,
+                        edgecolor="k",
+                        linewidth=0.4,
+                        label=f"{NREMPupilDistributionDialog.CATEGORY_LABELS[category]} (n={category_values.size})",
+                    )
+            for value, label in zip(quartiles, ("Q1", "Median", "Q3")):
+                ax.axvline(value, color="k", linestyle="--", linewidth=1.2, label=f"{label}={value:.3f}")
+            ax.set_xlabel("Pupil diameter")
+            ax.set_ylabel("Count")
+            ax.set_title("Preview: NREM pupil-size distribution" if not created else "Saved NREM pupil-size distribution")
+            ax.grid(True, linestyle=":", alpha=0.4)
+            ax.legend(fontsize=8, frameon=False)
+        self.figure.tight_layout(pad=1.0)
+        self.canvas.draw()
+
 
 # -----------------------------
 # GUI
@@ -1034,6 +1296,9 @@ class VideoAnalysisApp(QMainWindow):
         self.low_freq_power_smoothed = None
         self._histogram_dialog = None
         self._nrem_pupil_dialog = None
+        self._nrem_pupil_review_dialog = None
+        self._nrem_pupil_scoring_dialog = None
+        self.pupil_nrem_scoring_created = False
         self._reset_plot_view_on_next_refresh = False
 
         self.initUI()
@@ -1272,10 +1537,10 @@ class VideoAnalysisApp(QMainWindow):
         self.histogramButton.clicked.connect(self.show_threshold_histogram_dialog)
         modeRow2.addWidget(self.histogramButton)
 
-        self.nremPupilButton = QPushButton("NREM pupil distribution")
-        self.nremPupilButton.setEnabled(False)
-        self.nremPupilButton.clicked.connect(self.show_nrem_pupil_dialog)
-        modeRow2.addWidget(self.nremPupilButton)
+        self.nremPupilScoringButton = QPushButton("NREM pupil scoring")
+        self.nremPupilScoringButton.setEnabled(False)
+        self.nremPupilScoringButton.clicked.connect(self.show_nrem_pupil_scoring_dialog)
+        modeRow2.addWidget(self.nremPupilScoringButton)
 
         self.revertThresholdsButton = QPushButton("Revert thresholds")
         self.revertThresholdsButton.setEnabled(False)
@@ -1799,6 +2064,12 @@ class VideoAnalysisApp(QMainWindow):
         self.pupil_nrem_diameter = np.asarray(sleep_state.get('pupil_nrem_diameter', []), dtype=float)
         self.pupil_nrem_category = np.asarray(sleep_state.get('pupil_nrem_category', []), dtype=np.int8)
         self.pupil_nrem_quartiles = np.asarray(sleep_state.get('pupil_nrem_quartiles', []), dtype=float)
+        self.pupil_nrem_scoring_created = bool(
+            sleep_state.get(
+                'pupil_nrem_scoring_created',
+                self.pupil_nrem_category.size == self.eye_frame_times.size and self.pupil_nrem_category.size > 0,
+            )
+        )
         if self.pupil_nrem_diameter.size not in (0, self.eye_frame_times.size):
             self.pupil_nrem_diameter = np.array([], dtype=float)
         if self.pupil_nrem_category.size not in (0, self.eye_frame_times.size):
@@ -1977,7 +2248,6 @@ class VideoAnalysisApp(QMainWindow):
         self.autoRescoreCheck.setChecked(False)
         self.rescoreButton.setEnabled(True)
         self.histogramButton.setEnabled(True)
-        self.nremPupilButton.setEnabled(True)
         self.saveButton.setEnabled(False)
         self.showVideosCheck.setEnabled(True)
         self.showOverlayCheck.setEnabled(True)
@@ -1990,6 +2260,7 @@ class VideoAnalysisApp(QMainWindow):
         self.showOverlayCheck.blockSignals(False)
 
         self.loaded = True
+        self._update_pupil_scoring_controls()
         self._state_dirty = False
         self._capture_saved_threshold_values()
         self._sync_threshold_widgets_to_values()
@@ -3240,12 +3511,14 @@ class VideoAnalysisApp(QMainWindow):
         sleep_state["left_video_crop"] = self._coerce_crop_rect(self.left_video_crop)
         sleep_state["right_video_crop"] = self._coerce_crop_rect(self.right_video_crop)
 
-        pupil_analysis = self._compute_nrem_pupil_analysis(sleep_state)
-        sleep_state["pupil_nrem_diameter"] = pupil_analysis["diameter"]
-        sleep_state["pupil_nrem_category"] = pupil_analysis["category"]
-        sleep_state["pupil_nrem_quartiles"] = pupil_analysis["quartiles"]
-        sleep_state["pupil_nrem_category_labels"] = dict(NREMPupilDistributionDialog.CATEGORY_LABELS)
-        sleep_state["pupil_nrem_analysis_version"] = 1
+        sleep_state["pupil_nrem_scoring_created"] = bool(self.pupil_nrem_scoring_created)
+        if self.pupil_nrem_scoring_created:
+            pupil_analysis = self._compute_nrem_pupil_analysis(sleep_state)
+            sleep_state["pupil_nrem_diameter"] = pupil_analysis["diameter"]
+            sleep_state["pupil_nrem_category"] = pupil_analysis["category"]
+            sleep_state["pupil_nrem_quartiles"] = pupil_analysis["quartiles"]
+            sleep_state["pupil_nrem_category_labels"] = dict(NREMPupilDistributionDialog.CATEGORY_LABELS)
+            sleep_state["pupil_nrem_analysis_version"] = 1
 
         if self.epoch_features_data is not None:
             sleep_state["epoch_features"] = {
@@ -3264,6 +3537,7 @@ class VideoAnalysisApp(QMainWindow):
         self.loaded_sleep_state = sleep_state
         self._capture_saved_threshold_values()
         self._state_dirty = False
+        self._update_pupil_scoring_controls()
         self._update_save_button_state()
         QMessageBox.information(self, "Sleep scoring", "Updated sleep scoring data saved successfully.")
         return True
@@ -3489,16 +3763,91 @@ class VideoAnalysisApp(QMainWindow):
             quartiles = np.full(3, np.nan, dtype=float)
             nrem_categories = np.array([], dtype=np.int8)
             counts = [0, 0, 0]
-        return {"diameter": diameter, "category": category, "quartiles": quartiles, "nrem_diameters": nrem_diameters, "nrem_categories": nrem_categories, "counts": counts}
+        return {
+            "diameter": diameter,
+            "category": category,
+            "quartiles": quartiles,
+            "nrem_diameters": nrem_diameters,
+            "nrem_categories": nrem_categories,
+            "counts": counts,
+            "state_at_eye": state_at_eye,
+            "valid_mask": np.isfinite(diameter),
+        }
 
-    def _saved_nrem_pupil_analysis(self):
-        if not self.loaded or not isinstance(self.loaded_sleep_state, dict):
-            return {"nrem_diameters": np.array([]), "nrem_categories": np.array([], dtype=np.int8), "quartiles": np.full(3, np.nan), "counts": [0, 0, 0]}
-        return self._compute_nrem_pupil_analysis(self.loaded_sleep_state)
+    def _pupil_quality_summary(self):
+        analysis = self._compute_nrem_pupil_analysis(self.loaded_sleep_state)
+        eye_times = np.asarray(self.eye_frame_times, dtype=float)
+        left = np.asarray(self.left_eyedat.get("radius", []), dtype=float)
+        right = np.asarray(self.right_eyedat.get("radius", []), dtype=float)
+        n = eye_times.size
+        left_valid = np.zeros(n, dtype=bool)
+        right_valid = np.zeros(n, dtype=bool)
+        left_valid[:min(n, left.size)] = np.isfinite(left[:n]) & (left[:n] > 0)
+        right_valid[:min(n, right.size)] = np.isfinite(right[:n]) & (right[:n] > 0)
+        state_at_eye = analysis["state_at_eye"]
+        nrem = state_at_eye == STATE_NREM
+        valid = analysis["valid_mask"]
+        def pct(value, total):
+            return 100.0 * value / total if total else 0.0
+        return {
+            "total_frames": n,
+            "left_valid": int(left_valid.sum()),
+            "right_valid": int(right_valid.sum()),
+            "any_valid": int((left_valid | right_valid).sum()),
+            "left_percent": pct(int(left_valid.sum()), n),
+            "right_percent": pct(int(right_valid.sum()), n),
+            "any_percent": pct(int((left_valid | right_valid).sum()), n),
+            "nrem_frames": int(nrem.sum()),
+            "nrem_valid": int((nrem & valid).sum()),
+            "nrem_missing": int((nrem & ~valid).sum()),
+            "nrem_percent": pct(int((nrem & valid).sum()), int(nrem.sum())),
+        }
+
+    def _update_pupil_scoring_controls(self):
+        loaded = bool(getattr(self, "loaded", False))
+        created = loaded and bool(getattr(self, "pupil_nrem_scoring_created", False))
+        self.nremPupilScoringButton.setEnabled(loaded)
+
+    def _create_nrem_pupil_scoring(self):
+        if not self.loaded:
+            return False
+        if self._state_dirty:
+            reply = QMessageBox.question(
+                self,
+                "Save scoring first",
+                "Sleep-state changes have not been saved. Save scoring before creating NREM pupil scoring?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply != QMessageBox.StandardButton.Save or not self.saveSleepScoring():
+                return False
+        self.pupil_nrem_scoring_created = True
+        self._state_dirty = True
+        self._update_pupil_scoring_controls()
+        self._update_save_button_state()
+        return True
+
+    def show_nrem_pupil_scoring_dialog(self):
+        if not self.loaded:
+            QMessageBox.warning(self, "NREM pupil scoring", "Load sleep scoring data first.")
+            return
+        if self._nrem_pupil_scoring_dialog is None:
+            self._nrem_pupil_scoring_dialog = NREMPupilScoringDialog(self)
+        self._nrem_pupil_scoring_dialog.refresh()
+        self._nrem_pupil_scoring_dialog.show()
+        self._nrem_pupil_scoring_dialog.raise_()
+        self._nrem_pupil_scoring_dialog.activateWindow()
+
+    def _saved_nrem_pupil_analysis(self, include_state=False):
+        if not self.loaded or not isinstance(self.loaded_sleep_state, dict) or not self.pupil_nrem_scoring_created:
+            empty = {"nrem_diameters": np.array([]), "nrem_categories": np.array([], dtype=np.int8), "quartiles": np.full(3, np.nan), "counts": [0, 0, 0], "category": np.array([], dtype=np.int8), "state_at_eye": np.array([], dtype=int)}
+            return empty
+        result = self._compute_nrem_pupil_analysis(self.loaded_sleep_state)
+        return result
 
     def show_nrem_pupil_dialog(self):
-        if not self.loaded:
-            QMessageBox.warning(self, "NREM pupil distribution", "Load sleep scoring data first.")
+        if not self.loaded or not self.pupil_nrem_scoring_created:
+            QMessageBox.warning(self, "NREM pupil distribution", "Create NREM pupil scoring before viewing the distribution.")
             return
         if self._state_dirty:
             reply = QMessageBox.question(
@@ -3516,6 +3865,27 @@ class VideoAnalysisApp(QMainWindow):
         self._nrem_pupil_dialog.show()
         self._nrem_pupil_dialog.raise_()
         self._nrem_pupil_dialog.activateWindow()
+
+    def show_nrem_pupil_review_dialog(self):
+        if not self.loaded or not self.pupil_nrem_scoring_created:
+            QMessageBox.warning(self, "Review NREM pupil substates", "Create NREM pupil scoring before reviewing substates.")
+            return
+        if self._state_dirty:
+            reply = QMessageBox.question(
+                self,
+                "Save scoring first",
+                "Pupil or sleep-state changes have not been saved. Save scoring before reviewing substates?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply != QMessageBox.StandardButton.Save or not self.saveSleepScoring():
+                return
+        if self._nrem_pupil_review_dialog is None:
+            self._nrem_pupil_review_dialog = NREMPupilReviewDialog(self)
+        self._nrem_pupil_review_dialog.refresh()
+        self._nrem_pupil_review_dialog.show()
+        self._nrem_pupil_review_dialog.raise_()
+        self._nrem_pupil_review_dialog.activateWindow()
 
     def show_threshold_histogram_dialog(self):
         if not self.loaded:

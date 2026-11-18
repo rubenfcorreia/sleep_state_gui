@@ -79,13 +79,17 @@ python sleep_state_gui.py
 
 ### NREM pupil substates
 
-- Click **NREM pupil distribution** after loading an experiment to view the saved-data pupil distribution during NREM.
-- If sleep-state edits are unsaved, the GUI asks you to save scoring before opening the window.
+- Pupil substates are not created automatically for every ExpID.
+- Click **NREM pupil scoring** to open one combined preview and review window.
+- Before creation, the window shows pupil-detection coverage, the proposed NREM histogram, quartile cutoffs, and category counts.
+- Creation is a manual decision; sparse detection produces a warning but is never silently applied.
+- After creation, the same window shows the saved distribution and provides access to NREM substate review with filters and Previous/Next bout navigation.
+- If sleep-state or NREM pupil scoring edits are unsaved, the GUI asks you to save scoring before browsing or opening the distribution.
 - Valid left/right pupil diameters are averaged per eye frame, with one-eye fallback when needed.
 - The distribution is divided into four quartiles: small (Q1), medium (the two middle quartiles), and big (Q4).
 - Pupil categories are substates layered on top of the normal sleep-state classification; they do not replace `state_epoch` or `state_10hz`.
 - The aligned substate mask uses `-1` for every non-NREM frame and every NREM frame without valid pupil data.
-- Saved scoring files store the pupil substate array, aligned diameters, and quartile metadata separately from the sleep-state labels.
+- Saved scoring files store the creation status, pupil substate array, aligned diameters, and quartile metadata separately from the sleep-state labels.
 
 ### Spectrogram display controls
 
@@ -188,6 +192,7 @@ Saved as a Python pickle dictionary:
   - `left_video_crop`
   - `right_video_crop`
 - NREM pupil substates:
+  - `pupil_nrem_scoring_created`: whether the user explicitly created NREM pupil scoring for the ExpID.
   - `pupil_nrem_diameter`: pupil diameter aligned to `eye_frame_times`.
   - `pupil_nrem_category`: aligned substate mask (`-1` non-NREM/invalid, `0` small, `1` medium, `2` big).
   - `pupil_nrem_quartiles`: Q1, median, and Q3 calculated from valid NREM pupil frames.
