@@ -80,7 +80,7 @@ python sleep_state_gui.py
 ### NREM pupil substates
 
 - Pupil substates are not created automatically for every ExpID.
-- Click **NREM pupil scoring** to open one combined preview and review window.
+- Click **NREM pupil scoring** to open one combined preview and review window. Enter multiple ExpIDs from the same animal, including recordings from different days, and choose **Preview selected ExpIDs** to pool their valid NREM pupil diameters. Choose **Apply** to update the current ExpID in memory for review, then choose **Save NREM pupil scoring** to write the shared sextile cutoffs and per-frame categories to every selected ExpID. Mixed-animal selections are rejected.
 - Before creation, the window shows pupil-detection coverage, the proposed NREM histogram, sextile cutoffs, and category counts.
 - Creation is a manual decision; sparse detection produces a warning but is never silently applied.
 - After creation, the same window shows the saved distribution and provides access to NREM substate review with filters and Previous/Next bout navigation.

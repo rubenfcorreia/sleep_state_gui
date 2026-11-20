@@ -1009,12 +1009,11 @@ class NREMPupilReviewDialog(QtWidgets.QDialog):
         state_at_eye = np.asarray(analysis["state_at_eye"], dtype=int)
         display = np.full(category.size, np.nan, dtype=float)
         display[category >= 0] = category[category >= 0]
-        missing = (state_at_eye == STATE_NREM) & (category == -1)
-        display[missing] = 3
+        display[category < 0] = 5
         pupil_ax.step(eye_times, display, where="post", color="tab:purple", linewidth=1.2)
         pupil_ax.set_ylabel("Pupil NREM")
-        pupil_ax.set_yticks([0, 1, 2, 3])
-        pupil_ax.set_yticklabels(["small", "medium", "big", "missing"])
+        pupil_ax.set_yticks([0, 1, 2, 3, 4, 5])
+        pupil_ax.set_yticklabels(["extra small", "small", "medium", "big", "extra big", "unassigned"])
         pupil_ax.set_xlabel("Time (s)")
         pupil_ax.grid(True, linestyle=":", alpha=0.35)
         if self.bouts:
@@ -1099,7 +1098,7 @@ class NREMPupilDistributionDialog(QtWidgets.QDialog):
                     linewidth=0.4,
                     label=f"{self.CATEGORY_LABELS[category]} (n={category_values.size})",
                 )
-        for value, label in zip(sextiles, ("S1", "S2", "S3", "S4", "S5", "S6")):
+        for value, label in zip(sextiles, ("S1/S2", "S2/S3", "S3/S4", "S4/S5", "S5/S6")):
             ax.axvline(value, color="k", linestyle="--", linewidth=1.2, label=f"{label}={value:.3f}")
         ax.set_xlabel("Pupil diameter")
         ax.set_ylabel("Count")
@@ -1119,6 +1118,20 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+        layout.addWidget(QLabel("Scoring Exp IDs (comma or newline separated):"))
+        self.group_ids_edit = QPlainTextEdit()
+        self.group_ids_edit.setPlaceholderText("2025-06-12_01_MOUSE, 2025-06-12_02_MOUSE")
+        self.group_ids_edit.setFixedHeight(52)
+        layout.addWidget(self.group_ids_edit)
+        self.calculate_group_button = QPushButton("Preview selected ExpIDs")
+        self.calculate_group_button.clicked.connect(self._calculate_group_clicked)
+        layout.addWidget(self.calculate_group_button)
+        self.group_status = QLabel("Current experiment only")
+        self.group_status.setStyleSheet("color: gray;")
+        layout.addWidget(self.group_status)
+        self.group_result = None
+        self.group_applied = False
+        self._last_refreshed_exp_id = ""
         self.figure = Figure(figsize=(8, 5))
         self.canvas = FigureCanvas(self.figure)
         layout.addWidget(self.canvas)
@@ -1126,6 +1139,10 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
         self.create_button = QPushButton()
         self.create_button.clicked.connect(self._create_clicked)
         controls.addWidget(self.create_button)
+        self.save_group_button = QPushButton("Save NREM pupil scoring")
+        self.save_group_button.clicked.connect(self._save_group_clicked)
+        self.save_group_button.setEnabled(False)
+        controls.addWidget(self.save_group_button)
         self.review_button = QPushButton("Review NREM pupil substates")
         self.review_button.clicked.connect(self._review_clicked)
         controls.addWidget(self.review_button)
@@ -1135,17 +1152,55 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
         layout.addLayout(controls)
 
     def _create_clicked(self):
-        if self.app._create_nrem_pupil_scoring():
+        if self.group_result is not None:
+            if self.app._apply_nrem_pupil_scoring_for_group(self.group_result):
+                self.group_applied = True
+                self.group_status.setText("Applied in memory; review it, then save when ready")
+                self.refresh()
+        elif self.app._create_nrem_pupil_scoring():
+            self.refresh()
+
+    def _save_group_clicked(self):
+        if self.group_result is not None and self.group_applied:
+            if self.app._save_nrem_pupil_scoring_for_group(self.group_result):
+                self.group_result = None
+                self.group_applied = False
+                self.group_status.setText("Saved scoring for selected ExpIDs")
+                self.refresh()
+
+    def _calculate_group_clicked(self):
+        result = self.app._calculate_nrem_pupil_group(self.group_ids_edit.toPlainText())
+        if result is not None:
+            self.group_result = result
+            self.group_applied = False
+            self.group_status.setText(f"Preview ready for {len(result['items'])} ExpIDs")
             self.refresh()
 
     def _review_clicked(self):
         self.app.show_nrem_pupil_review_dialog()
 
     def refresh(self):
+        current_id = str(getattr(self.app, "expID", "")).strip()
+        if current_id and current_id != self._last_refreshed_exp_id:
+            self.group_ids_edit.setPlainText(current_id)
+            if self._last_refreshed_exp_id:
+                self.group_result = None
+                self.group_applied = False
+                self.group_status.setText("Current experiment only")
+            self._last_refreshed_exp_id = current_id
+        elif not self.group_ids_edit.toPlainText().strip() and current_id:
+            self.group_ids_edit.setPlainText(current_id)
         summary = self.app._pupil_quality_summary()
         created = bool(self.app.pupil_nrem_scoring_created)
-        self.create_button.setText("Recreate NREM pupil scoring" if created else "Create NREM pupil scoring")
-        self.review_button.setEnabled(created)
+        if self.group_result is not None:
+            self.create_button.setText("Applied" if self.group_applied else f"Apply NREM pupil scoring for {len(self.group_result['items'])} ExpIDs")
+            self.create_button.setEnabled(not self.group_applied)
+            self.save_group_button.setEnabled(self.group_applied)
+        else:
+            self.create_button.setText("Recreate NREM pupil scoring" if created else "Create NREM pupil scoring")
+            self.create_button.setEnabled(True)
+            self.save_group_button.setEnabled(False)
+        self.review_button.setEnabled(created and (self.group_result is None or self.group_applied))
         self.summary.setText(
             f"Eye frames: {summary['total_frames']} | "
             f"Valid left: {summary['left_valid']} ({summary['left_percent']:.1f}%) | "
@@ -1161,7 +1216,9 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
             self.summary.setText(self.summary.text() + "\n\nWarning: pupil detection is very sparse for this ExpID.")
 
         self.figure.clear()
-        if created:
+        if self.group_result is not None:
+            analysis = self.group_result["pooled_analysis"]
+        elif created:
             analysis = self.app._saved_nrem_pupil_analysis()
         else:
             analysis = self.app._compute_nrem_pupil_analysis(self.app.loaded_sleep_state)
@@ -1187,7 +1244,7 @@ class NREMPupilScoringDialog(QtWidgets.QDialog):
                         linewidth=0.4,
                         label=f"{NREMPupilDistributionDialog.CATEGORY_LABELS[category]} (n={category_values.size})",
                     )
-            for value, label in zip(sextiles, ("S1", "S2", "S3", "S4", "S5", "S6")):
+            for value, label in zip(sextiles, ("S1/S2", "S2/S3", "S3/S4", "S4/S5", "S5/S6")):
                 ax.axvline(value, color="k", linestyle="--", linewidth=1.2, label=f"{label}={value:.3f}")
             ax.set_xlabel("Pupil diameter")
             ax.set_ylabel("Count")
@@ -3738,7 +3795,7 @@ class VideoAnalysisApp(QMainWindow):
         if not self._auto_rescore_enabled():
             self.rerun_classification()
 
-    def _compute_nrem_pupil_analysis(self, sleep_state):
+    def _compute_nrem_pupil_analysis(self, sleep_state, sextile_thresholds=None):
         eye_times = np.asarray(getattr(self, "eye_frame_times", []), dtype=float)
         left = np.asarray(getattr(self, "left_eyedat", {}).get("radius", []), dtype=float)
         right = np.asarray(getattr(self, "right_eyedat", {}).get("radius", []), dtype=float)
@@ -3775,7 +3832,12 @@ class VideoAnalysisApp(QMainWindow):
         nrem_diameters = diameter[nrem_mask]
         category = np.full(eye_times.size, -1, dtype=np.int8)
         if nrem_diameters.size:
-            sextiles = np.percentile(nrem_diameters, [100 / 6, 200 / 6, 300 / 6, 400 / 6, 500 / 6]).astype(float)
+            if sextile_thresholds is None:
+                sextiles = np.percentile(nrem_diameters, [100 / 6, 200 / 6, 300 / 6, 400 / 6, 500 / 6]).astype(float)
+            else:
+                sextiles = np.asarray(sextile_thresholds, dtype=float)
+                if sextiles.shape != (5,) or not np.all(np.isfinite(sextiles)):
+                    raise ValueError("sextile thresholds must contain five finite values")
             category[nrem_mask & (diameter <= sextiles[0])] = 0
             category[nrem_mask & (diameter > sextiles[0]) & (diameter <= sextiles[1])] = 1
             category[nrem_mask & (diameter > sextiles[1]) & (diameter <= sextiles[3])] = 2
@@ -3797,6 +3859,155 @@ class VideoAnalysisApp(QMainWindow):
             "state_at_eye": state_at_eye,
             "valid_mask": np.isfinite(diameter),
         }
+
+    def _parse_nrem_pupil_group_ids(self, raw):
+        ids = []
+        duplicates = []
+        for value in raw.replace(",", "\n").splitlines():
+            exp_id = value.strip()
+            if not exp_id:
+                continue
+            if exp_id in ids and exp_id not in duplicates:
+                duplicates.append(exp_id)
+            elif exp_id not in ids:
+                ids.append(exp_id)
+        current_id = str(getattr(self, "expID", "")).strip()
+        if current_id and current_id not in ids:
+            ids.insert(0, current_id)
+        if duplicates:
+            raise ValueError("Duplicate ExpID(s): " + ", ".join(duplicates))
+        if not ids:
+            raise ValueError("Enter at least one ExpID")
+        return ids
+
+    def _load_nrem_pupil_group(self, exp_ids):
+        records = []
+        reference_animal = None
+        for exp_id in exp_ids:
+            animal_id, _, _, processed, _ = paths.find_paths(self.userID, exp_id)
+            animal_id = str(animal_id)
+            if reference_animal is None:
+                reference_animal = animal_id
+            elif animal_id != reference_animal:
+                raise ValueError(
+                    "Selected ExpIDs must belong to the same animal; "
+                    f"{exp_id} resolves to animal {animal_id}, while the first ExpID resolves to {reference_animal}."
+                )
+            recording_dir = os.path.join(processed, "recordings")
+            sleep_path = os.path.join(processed, "sleep_score", self._sleep_state_basename())
+            if not os.path.isfile(sleep_path):
+                raise FileNotFoundError(f"{exp_id}: {os.path.basename(sleep_path)} not found")
+            with open(sleep_path, "rb") as handle:
+                sleep_state = pickle.load(handle)
+            ok, error = self._validate_sleep_state_dict(sleep_state, sleep_path)
+            if not ok:
+                raise ValueError(error)
+            with open(os.path.join(recording_dir, "dlcEyeLeft.pickle"), "rb") as handle:
+                left = pickle.load(handle)
+            with open(os.path.join(recording_dir, "dlcEyeRight.pickle"), "rb") as handle:
+                right = pickle.load(handle)
+            eye_times = np.load(os.path.join(recording_dir, "eye_frame_times.npy")).astype(float)
+            records.append({"exp_id": exp_id, "animal_id": animal_id, "path": sleep_path, "state": sleep_state, "eye_times": eye_times, "left": left, "right": right})
+        return records
+
+    def _compute_nrem_pupil_record(self, record, sextile_thresholds=None):
+        proxy = type("_PupilRecord", (), {})()
+        proxy.eye_frame_times = record["eye_times"]
+        proxy.left_eyedat = record["left"]
+        proxy.right_eyedat = record["right"]
+        return VideoAnalysisApp._compute_nrem_pupil_analysis(proxy, record["state"], sextile_thresholds)
+
+    def _calculate_nrem_pupil_group(self, raw_ids):
+        if self._state_dirty:
+            reply = QMessageBox.question(
+                self, "Save scoring first",
+                "Sleep-state changes have not been saved. Save scoring before calculating the group preview?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if reply != QMessageBox.StandardButton.Save or not self.saveSleepScoring():
+                return None
+        try:
+            exp_ids = self._parse_nrem_pupil_group_ids(raw_ids)
+            records = self._load_nrem_pupil_group(exp_ids)
+            raw_analyses = [self._compute_nrem_pupil_record(record) for record in records]
+            values = [analysis["nrem_diameters"] for analysis in raw_analyses if analysis["nrem_diameters"].size]
+            pooled_values = np.concatenate(values) if values else np.array([], dtype=float)
+            thresholds = (
+                np.percentile(pooled_values, [100 / 6, 200 / 6, 300 / 6, 400 / 6, 500 / 6]).astype(float)
+                if pooled_values.size else np.full(5, np.nan, dtype=float)
+            )
+            scored = []
+            for record in records:
+                scored.append(self._compute_nrem_pupil_record(record, thresholds) if pooled_values.size else self._compute_nrem_pupil_record(record))
+            pooled_categories = np.concatenate([analysis["nrem_categories"] for analysis in scored]) if scored and pooled_values.size else np.array([], dtype=np.int8)
+            pooled_analysis = {
+                "nrem_diameters": pooled_values,
+                "nrem_categories": pooled_categories,
+                "sextiles": thresholds,
+                "counts": [int(np.count_nonzero(pooled_categories == value)) for value in range(5)],
+            }
+            return {"exp_ids": exp_ids, "items": records, "analyses": scored, "sextiles": thresholds, "pooled_analysis": pooled_analysis}
+        except Exception as exc:
+            QMessageBox.critical(self, "NREM pupil group", f"Could not calculate the selected ExpIDs:\n{exc}")
+            return None
+
+    def _apply_nrem_pupil_scoring_for_group(self, result):
+        if self._state_dirty:
+            QMessageBox.warning(self, "NREM pupil scoring", "Save or discard current sleep-state edits, then recalculate the group preview.")
+            return False
+        current_record = next((record for record in result["items"] if record["exp_id"] == self.expID), None)
+        current_analysis = next((analysis for record, analysis in zip(result["items"], result["analyses"]) if record["exp_id"] == self.expID), None)
+        if current_record is None or current_analysis is None:
+            QMessageBox.warning(self, "NREM pupil scoring", "The current ExpID is not included in the selected group.")
+            return False
+        state = dict(current_record["state"])
+        state["pupil_nrem_scoring_created"] = True
+        state["pupil_nrem_diameter"] = current_analysis["diameter"]
+        state["pupil_nrem_category"] = current_analysis["category"]
+        state["pupil_nrem_sextiles"] = result["sextiles"]
+        state["pupil_nrem_category_labels"] = dict(NREMPupilDistributionDialog.CATEGORY_LABELS)
+        state["pupil_nrem_analysis_version"] = 2
+        self._populate_from_sleep_state(state, self.sleep_state_path)
+        self._state_dirty = True
+        self._update_pupil_scoring_controls()
+        self._update_save_button_state()
+        return True
+
+    def _save_nrem_pupil_scoring_for_group(self, result):
+        temp_paths = []
+        try:
+            for record, analysis in zip(result["items"], result["analyses"]):
+                state = dict(record["state"])
+                state["pupil_nrem_scoring_created"] = True
+                state["pupil_nrem_diameter"] = analysis["diameter"]
+                state["pupil_nrem_category"] = analysis["category"]
+                state["pupil_nrem_sextiles"] = result["sextiles"]
+                state["pupil_nrem_category_labels"] = dict(NREMPupilDistributionDialog.CATEGORY_LABELS)
+                state["pupil_nrem_analysis_version"] = 2
+                directory = os.path.dirname(record["path"])
+                fd, temp_path = tempfile.mkstemp(prefix=".nrem_pupil_", suffix=".pickle", dir=directory)
+                os.close(fd)
+                with open(temp_path, "wb") as handle:
+                    pickle.dump(state, handle)
+                temp_paths.append((temp_path, record["path"], record["exp_id"], state))
+            for temp_path, path, _, _ in temp_paths:
+                os.replace(temp_path, path)
+            current = next((state for _, _, exp_id, state in temp_paths if exp_id == self.expID), None)
+            if current is not None:
+                self._populate_from_sleep_state(current, self.sleep_state_path)
+                self._state_dirty = False
+                self._update_save_button_state()
+            QMessageBox.information(self, "NREM pupil scoring", f"Saved NREM pupil scoring for {len(temp_paths)} ExpIDs.")
+            return True
+        except Exception as exc:
+            for temp_path, _, _, _ in temp_paths:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            QMessageBox.critical(self, "NREM pupil group", f"Failed to save scoring: {exc}")
+            return False
 
     def _pupil_quality_summary(self):
         analysis = self._compute_nrem_pupil_analysis(self.loaded_sleep_state)
