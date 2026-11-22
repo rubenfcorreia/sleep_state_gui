@@ -91,6 +91,19 @@ python sleep_state_gui.py
 - The aligned substate mask uses `-1` for every non-NREM frame and every NREM frame without valid pupil data.
 - Saved scoring files store the creation status, pupil substate array, aligned diameters, and sextile metadata separately from the sleep-state labels.
 
+### Pupil-assisted sleep addon
+
+- Click **Run pupil addon** after loading sleep scoring data to calculate radius-based pupil evidence without changing `state_epoch` or `state_10hz`.
+- Left/right radii are averaged when both are valid, with one-eye fallback. Missing, occluded, tracking-failure, and out-of-range samples are retained in the saved quality mask.
+- Pupil velocity is calculated only across adjacent valid eye frames.
+- REM support requires small pupil radius, compatible pupil velocity, sleep-state context, and persistence for at least `min_sleep_state_sec`; velocity alone never creates REM.
+- Invalid pupil data never imply wake or sleep. Existing EEG/EMG labels remain the fallback.
+- Results are saved under `pupil_classifier`, including radius, velocity, quality, confidence, disagreement, calibration, and replacement-preview arrays.
+- The review window opens automatically after the addon finishes and shows radius, radius velocity, quality codes, and pupil-only states on a shared time axis.
+- Classification modes are **EEG/EMG** and **Pupil-only**. Running the pupil addon opens the review automatically without changing canonical labels; selecting **Pupil-only** applies the pupil result, while selecting **EEG/EMG** restores the archived labels.
+- **Pupil-only** mode reuses the shared `state_epoch`/`state_10hz` arrays only after explicit application. The prior EEG/EMG arrays are archived as `eeg_emg_state_epoch` and `eeg_emg_state_10hz` and can be restored.
+- Without a trusted REM reference, pupil-only scoring does not assign REM; ambiguous periods use state `-1` with an unassigned reason.
+
 ### Spectrogram display controls
 
 - Saturation percentile input for 0-20 Hz view.
