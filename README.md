@@ -93,16 +93,42 @@ python sleep_state_gui.py
 
 ### Pupil-assisted sleep addon
 
-- Click **Run pupil addon** after loading sleep scoring data to calculate radius-based pupil evidence without changing `state_epoch` or `state_10hz`.
+- Click **Run pupil addon** after loading sleep scoring data to calculate radius-based pupil evidence without changing the canonical EEG/EMG labels.
 - Left/right radii are averaged when both are valid, with one-eye fallback. Missing, occluded, tracking-failure, and out-of-range samples are retained in the saved quality mask.
 - Pupil velocity is calculated only across adjacent valid eye frames.
-- REM support requires small pupil radius, compatible pupil velocity, sleep-state context, and persistence for at least `min_sleep_state_sec`; velocity alone never creates REM.
+- REM support requires small pupil radius, compatible pupil velocity, sleep-state context, and persistence for at least min_sleep_state_sec; velocity alone never creates REM.
+- In pupil-only scoring, wheel locomotion above locomotion_threshold is the only behavioral evidence that directly assigns **active wake**. Face motion is stored as a separate movement/conflict flag: it can block automatic REM assignment and trigger review, but it does not by itself assign active wake.
+- When no face-motion threshold is supplied, the threshold is estimated from the signal as median + 3 × MAD. Face motion blocks automatic REM, but pupil-radius evidence still determines whether the non-REM result is NREM, quiet wake, or unassigned.
+- EEG/EMG scoring remains independent: its active-wake rule uses wheel locomotion and EMG activity, not the pupil-video face-motion metric.
 - Invalid pupil data never imply wake or sleep. Existing EEG/EMG labels remain the fallback.
-- Results are saved under `pupil_classifier`, including radius, velocity, quality, confidence, disagreement, calibration, and replacement-preview arrays.
-- The review window opens automatically after the addon finishes and shows radius, radius velocity, quality codes, and pupil-only states on a shared time axis.
-- Classification modes are **EEG/EMG** and **Pupil-only**. Running the pupil addon opens the review automatically without changing canonical labels; selecting **Pupil-only** applies the pupil result, while selecting **EEG/EMG** restores the archived labels.
-- **Pupil-only** mode reuses the shared `state_epoch`/`state_10hz` arrays only after explicit application. The prior EEG/EMG arrays are archived as `eeg_emg_state_epoch` and `eeg_emg_state_10hz` and can be restored.
-- Without a trusted REM reference, pupil-only scoring does not assign REM; ambiguous periods use state `-1` with an unassigned reason.
+- Results are saved under pupil_classifier, including radius, velocity, quality, confidence, movement evidence, disagreement, calibration, and replacement-preview arrays. Movement evidence is stored separately for wheel-active, face-motion, and combined movement flags.
+
+#### Pupil addon calibration
+
+- The addon uses two tabs in one window: **Calibration** and **Sleep-state confirmation**.
+- The window automatically resizes to the active tab: the calibration tab uses the larger plotting layout, while the confirmation tab uses a compact review layout.
+- Calibration controls include pooled state cut-offs for REM, NREM, and quiet wake. **Apply** saves the shared cut-offs to all selected calibration ExpIDs and refreshes the pupil and combined results; **Reset** restores the calculated values.
+- Cut-off examples are pooled across all selected calibration ExpIDs. They are selected by pupil radius relative to the selected cut-off:
+  - **Smaller radius than cut-off** uses valid samples with radius < cut-off.
+  - **Larger radius than cut-off** uses valid samples with radius >= cut-off.
+- The examples are not temporal before/after samples. Each card shows the corresponding single eye frame, pooled radius, ExpID, timestamp, source state, and selected eye.
+- The selected ExpID changes only the individual radius trace; it does not restrict the pooled examples.
+
+#### Sleep-state confirmation
+
+- The confirmation tab reviews EEG/pupil disagreements on 10-second epochs.
+- It shows EEG, pupil, current combined state, review status, and pupil movement sources (wheel, face motion, or none).
+- **Show in main viewer** moves the main timeline to the selected epoch.
+- **Keep EEG**, **Keep pupil**, and **Set unassigned** update the reviewed combined classification and automatically advance to the next disagreement.
+- The confirmation tab is separate from calibration; the obsolete REM-candidate navigation/confirmation section is no longer part of the calibration workflow.
+
+#### Classification modes
+
+- Available modes are **EEG/EMG**, **Pupil-only**, **Combined**, and **Reviewed combined**.
+- **Pupil-only** applies pupil classifications explicitly and archives the prior EEG/EMG arrays for restoration.
+- **Combined** accepts epochs where EEG/EMG and pupil agree and marks conflicts for review. Missing or unassigned EEG/pupil states remain unassigned rather than being treated as agreement.
+- **Reviewed combined** applies the decisions made in the confirmation tab. Decisions are persisted per epoch with their selected source (EEG, pupil, or unassigned).
+- Without a trusted REM reference, pupil-only scoring does not assign REM; ambiguous periods use state -1 with an unassigned reason.
 
 ### Spectrogram display controls
 

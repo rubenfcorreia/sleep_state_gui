@@ -12,10 +12,18 @@ from pupil_sleep_classifier import (
     combine_pupil_radius,
     apply_radius_cutoffs,
     apply_rem_threshold,
+    combine_epoch_states,
 )
 
 
 class PupilSleepClassifierTests(unittest.TestCase):
+    def test_combined_states_accept_agreement_and_flag_conflicts(self):
+        result = combine_epoch_states([0, 2, 3, -1], [0, 3, 3, 2])
+        np.testing.assert_array_equal(result["state"], [0, -1, 3, -1])
+        np.testing.assert_array_equal(result["agreement"], [True, False, True, False])
+        np.testing.assert_array_equal(result["disagreement"], [False, True, False, False])
+        np.testing.assert_array_equal(result["needs_review"], [False, True, False, True])
+
     def test_combines_two_eyes_and_falls_back_to_one_eye(self):
         times = np.arange(4, dtype=float)
         result = combine_pupil_radius(times, [2, np.nan, 4, 5], [4, 3, np.nan, 7])
@@ -81,6 +89,24 @@ class PupilSleepClassifierTests(unittest.TestCase):
         np.testing.assert_allclose(calibration["radius_cutoffs"], [25.75, 50.5, 75.25])
         self.assertEqual(calibration["state_sample_counts"], {"rem": 0, "nrem": 0, "quiet_wake": 0})
         self.assertEqual(calibration["valid_radius_samples"], 100)
+
+    def test_face_motion_flags_movement_without_forcing_active_wake(self):
+        times = np.arange(0.0, 30.0, 0.1)
+        result = classify_pupil_only(
+            times, np.full(times.size, 4.0), np.full(times.size, 4.0),
+            np.array([5.0, 15.0, 25.0]), output_10hz_t=times,
+            calibration={
+                "state_cutoffs": [3.0, 5.0, 8.0],
+                "rem_cutoff": 3.0, "nrem_cutoff": 5.0, "quiet_wake_cutoff": 8.0,
+                "rem_enabled": False,
+            },
+            wheel_t=times, wheel=np.zeros(times.size),
+            face_motion_t=times, face_motion=np.r_[np.zeros(100), np.ones(100), np.zeros(times.size - 200)],
+        )
+        self.assertTrue(np.all(result["state_10hz"] == 2))
+        self.assertFalse(np.any(result["active_wake_10hz"]))
+        self.assertTrue(np.any(result["face_motion_10hz"]))
+        self.assertTrue(np.any(result["movement_flag_10hz"]))
 
     def test_pupil_only_wheel_marks_active_wake(self):
         times = np.arange(0.0, 30.0, 0.1)

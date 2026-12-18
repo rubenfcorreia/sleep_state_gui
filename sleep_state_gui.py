@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QLabel, QPushButton, QLineEdit, QSlider, QMessageBox, QSizePolicy,
     QCheckBox, QRadioButton, QButtonGroup, QProgressBar, QDoubleSpinBox,
     QInputDialog, QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea,
-    QComboBox,
+    QComboBox, QTabWidget,
 )
 from PyQt6.QtCore import Qt, QTimer
 
@@ -65,6 +65,7 @@ from pupil_sleep_classifier import (
     apply_radius_cutoffs,
     apply_rem_threshold,
     apply_state_cutoffs,
+    combine_epoch_states,
     PUPIL_ACTIVE_WAKE,
     PUPIL_QUIET_WAKE,
     PUPIL_NREM,
@@ -1044,7 +1045,8 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.app = parent
         self.setWindowTitle("Pupil cut-off review")
-        self.setMinimumSize(980, 760)
+        self.setMinimumSize(0, 0)
+        self._tab_sizes = {0: (1040, 760), 1: (720, 240)}
         self._updating = False
         self._drag_kind = None
         self._selected_cutoff_index = 0
@@ -1052,11 +1054,18 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         self._current_record = None
         self._preview_cutoffs = np.array([], dtype=float)
         self._applied_cutoffs = np.array([], dtype=float)
-        self.bouts = []
-        self.bout_index = 0
         self._example_cache = {}
 
         layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumSize(0, 0)
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        layout.addWidget(self.tabs)
+        calibration_page = QWidget()
+        calibration_page.setMinimumSize(0, 0)
+        calibration_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        calibration_layout = QVBoxLayout(calibration_page)
+        layout = calibration_layout
         top = QHBoxLayout()
         top.addWidget(QLabel("Selected ExpID:"))
         self.exp_combo = QComboBox()
@@ -1104,7 +1113,8 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         layout.addWidget(self.example_summary)
         examples = QHBoxLayout()
         self.example_labels = []
-        for heading in ("Before cut-off", "After cut-off"):
+        self.example_captions = []
+        for heading in ("Smaller radius than cut-off", "Larger radius than cut-off"):
             group = QVBoxLayout()
             title = QLabel(heading)
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1112,13 +1122,20 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
             group.addWidget(title)
             cards = QHBoxLayout()
             for _ in range(2):
-                label = QLabel("No valid example")
-                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                label.setWordWrap(True)
-                label.setMinimumSize(210, 150)
-                label.setStyleSheet("border: 1px solid #b0b0b0; background: #f5f5f5;")
-                cards.addWidget(label)
-                self.example_labels.append(label)
+                card = QVBoxLayout()
+                image_label = QLabel("No valid example")
+                image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                image_label.setMinimumSize(210, 105)
+                image_label.setStyleSheet("border: 1px solid #b0b0b0; background: #f5f5f5;")
+                caption = QLabel()
+                caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                caption.setWordWrap(True)
+                caption.setMinimumHeight(42)
+                card.addWidget(image_label)
+                card.addWidget(caption)
+                cards.addLayout(card)
+                self.example_labels.append(image_label)
+                self.example_captions.append(caption)
             group.addLayout(cards)
             examples.addLayout(group)
         layout.addLayout(examples)
@@ -1130,46 +1147,20 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", lambda event: setattr(self, "_drag_kind", None))
 
-        actions = QHBoxLayout()
-        self.previous_bout_button = QPushButton("Previous candidate")
-        self.previous_bout_button.clicked.connect(lambda: self._move_bout(-1))
-        actions.addWidget(self.previous_bout_button)
-        self.next_bout_button = QPushButton("Next candidate")
-        self.next_bout_button.clicked.connect(lambda: self._move_bout(1))
-        actions.addWidget(self.next_bout_button)
-        self.bout_label = QLabel("No candidate selected")
-        actions.addWidget(self.bout_label, 1)
-        self.open_video_button = QPushButton("Open eye video")
-        self.open_video_button.clicked.connect(self.open_selected_video)
-        actions.addWidget(self.open_video_button)
-        self.confirm_button = QPushButton("Confirm REM")
-        self.confirm_button.clicked.connect(lambda: self._review_rem(True))
-        actions.addWidget(self.confirm_button)
-        self.reject_button = QPushButton("Reject REM")
-        self.reject_button.clicked.connect(lambda: self._review_rem(False))
-        actions.addWidget(self.reject_button)
-        layout.addLayout(actions)
-
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
 
-    @staticmethod
-    def _find_bouts(mask, times, min_duration=0.0):
-        indices = np.flatnonzero(np.asarray(mask, dtype=bool))
-        if indices.size == 0:
-            return []
-        times = np.asarray(times, dtype=float)
-        diffs = np.diff(times[indices])
-        positive = diffs[np.isfinite(diffs) & (diffs > 0)]
-        gap_limit = max(float(np.nanmedian(positive) * 2.5), 0.5) if positive.size else 0.5
-        split = np.flatnonzero((~np.isfinite(diffs)) | (diffs > gap_limit)) + 1
-        groups = np.split(indices, split)
-        bouts = []
-        for group in groups:
-            if group.size and times[group[-1]] - times[group[0]] >= float(min_duration):
-                bouts.append((int(group[0]), int(group[-1])))
-        return bouts
+        self.confirmation_panel = SleepStateConfirmationDialog(self, app=self.app)
+        self.tabs.addTab(calibration_page, "Calibration")
+        self.tabs.addTab(self.confirmation_panel, "Sleep-state confirmation")
+        self.tabs.currentChanged.connect(self._resize_for_tab)
+        self.resize(*self._tab_sizes[0])
+
+    def _resize_for_tab(self, index):
+        width, height = self._tab_sizes.get(int(index), self._tab_sizes[0])
+        self.setMinimumSize(0, 0)
+        self.resize(int(width), int(height))
 
     def _set_controls(self, cutoffs):
         values = np.asarray(cutoffs, dtype=float).reshape(-1)
@@ -1255,56 +1246,73 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         states = np.asarray(result.get("pooled_state_labels", np.full(radius.size, -1)), dtype=int)
         n = min(radius.size, exp_ids.size, times.size, quality.size, states.size)
         radius, exp_ids, times, quality, states = radius[:n], exp_ids[:n], times[:n], quality[:n], states[:n]
-        state_pairs = (("REM", "NREM", 3, 2), ("NREM", "quiet wake", 2, 1), ("quiet wake", "above range", 1, None))
-        below_label, above_label, below_state, above_state = state_pairs[int(cutoff_index)]
+        side_labels = ("Smaller radius than cut-off", "Larger radius than cut-off")
         valid = np.isfinite(radius) & (radius > 0) & (quality == 0)
-        used = set()
         output = []
 
-        def add_examples(label, side_mask, preferred_state):
-            preferred = valid & side_mask
-            if preferred_state is not None:
-                preferred_state_mask = preferred & (states == preferred_state)
-                candidates = np.flatnonzero(preferred_state_mask)
-                fallback = np.flatnonzero(preferred)
-            else:
-                # Above the quiet-wake boundary, any valid radius is useful;
-                # the original state is shown as context instead of filtering it out.
-                candidates = np.array([], dtype=int)
-                fallback = np.flatnonzero(preferred)
+        def add_examples(label, side_mask):
+            candidates = np.flatnonzero(valid & side_mask)
             candidates = candidates[np.argsort(np.abs(radius[candidates] - threshold))]
-            fallback = fallback[np.argsort(np.abs(radius[fallback] - threshold))]
-            for index in np.r_[candidates, fallback]:
+            # Prefer different ExpIDs, but still fill both cards when the pooled
+            # data contain only one ExpID on that side of the cut-off.
+            chosen = []
+            seen_exp_ids = set()
+            for index in candidates:
                 exp_id = str(exp_ids[index])
-                if exp_id in used:
-                    continue
-                used.add(exp_id)
-                output.append((label, int(index)))
-                if sum(item[0] == label for item in output) >= 2:
+                if exp_id not in seen_exp_ids:
+                    chosen.append(int(index))
+                    seen_exp_ids.add(exp_id)
+                if len(chosen) == 2:
                     break
+            if len(chosen) < 2:
+                chosen_set = set(chosen)
+                for index in candidates:
+                    if int(index) not in chosen_set:
+                        chosen.append(int(index))
+                    if len(chosen) == 2:
+                        break
+            output.extend((label, index) for index in chosen)
 
-        add_examples(below_label, radius < threshold, below_state)
-        add_examples(above_label, radius >= threshold, above_state)
+        add_examples(side_labels[0], radius < threshold)
+        add_examples(side_labels[1], radius >= threshold)
         return output
 
-    def _example_pixmap(self, exp_id, time_value):
-        key = (str(exp_id), round(float(time_value), 3))
+    def _example_pixmap(self, exp_id, time_value, pooled_radius):
+        key = (str(exp_id), round(float(time_value), 3), round(float(pooled_radius), 3))
         if key in self._example_cache:
             return self._example_cache[key]
         try:
             assets = self.app._load_pupil_video_assets(exp_id)
             eye_times = np.asarray(assets["eye_times"], dtype=float)
             index = int(np.argmin(np.abs(eye_times - float(time_value))))
-            cap = cv2.VideoCapture(assets["left_video"])
-            frame = PupilVideoReviewWindow._frame(cap, index, assets["left"])
+            left_radius = np.asarray(assets["left"].get("radius", []), dtype=float)
+            right_radius = np.asarray(assets["right"].get("radius", []), dtype=float)
+            left_value = float(left_radius[index]) if index < left_radius.size else np.nan
+            right_value = float(right_radius[index]) if index < right_radius.size else np.nan
+            left_valid = np.isfinite(left_value) and left_value > 0
+            right_valid = np.isfinite(right_value) and right_value > 0
+            if left_valid and right_valid:
+                eye_name, video_key, eye_data = (
+                    ("left", "left_video", assets["left"])
+                    if abs(left_value - pooled_radius) <= abs(right_value - pooled_radius)
+                    else ("right", "right_video", assets["right"])
+                )
+            elif left_valid:
+                eye_name, video_key, eye_data = "left", "left_video", assets["left"]
+            elif right_valid:
+                eye_name, video_key, eye_data = "right", "right_video", assets["right"]
+            else:
+                return None
+            cap = cv2.VideoCapture(assets[video_key])
+            frame = PupilVideoReviewWindow._frame(cap, index, eye_data)
             cap.release()
             if frame is None:
                 return None
             height, width = frame.shape[:2]
             image = QtGui.QImage(frame.data, width, height, frame.strides[0], QtGui.QImage.Format.Format_RGB888).copy()
             pixmap = QtGui.QPixmap.fromImage(image)
-            self._example_cache[key] = pixmap
-            return pixmap
+            self._example_cache[key] = (pixmap, eye_name)
+            return pixmap, eye_name
         except Exception:
             return None
 
@@ -1320,19 +1328,30 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         states = np.asarray(result.get("pooled_state_labels", np.full(radius.size, -1)), dtype=int)
         state_names = {3: "REM", 2: "NREM", 1: "quiet wake", 0: "active wake", -1: "unassigned"}
         self.example_summary.setText(f"Pooled real examples around {label} = {threshold:.3g} radius")
-        for card, item in zip(self.example_labels, candidates):
+        for card, caption, item in zip(self.example_labels, self.example_captions, candidates):
             side, index = item
             exp_id, time_value, radius_value = str(exp_ids[index]), float(times[index]), float(radius[index])
             original_state = state_names.get(int(states[index]), "other")
-            pixmap = self._example_pixmap(exp_id, time_value)
-            card.setText(f"{side}  |  radius {radius_value:.3g}\nstate: {original_state}\n{exp_id} | {time_value:.2f} s")
-            if pixmap is not None:
-                card.setPixmap(pixmap.scaled(205, 105, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            frame_info = self._example_pixmap(exp_id, time_value, radius_value)
+            caption.setText(
+                f"{side} | pooled radius {radius_value:.3g}\n"
+                f"{exp_id} | {time_value:.2f} s | state: {original_state}"
+            )
+            if frame_info is not None:
+                pixmap, eye_name = frame_info
+                caption.setText(
+                    f"{side} | pooled radius {radius_value:.3g} | {eye_name} eye\n"
+                    f"{exp_id} | {time_value:.2f} s | state: {original_state}"
+                )
+                card.setText("")
+                card.setPixmap(pixmap.scaled(270, 105, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             else:
                 card.setPixmap(QtGui.QPixmap())
-        for card in self.example_labels[len(candidates):]:
+                card.setText("No valid eye frame")
+        for card, caption in zip(self.example_labels[len(candidates):], self.example_captions[len(candidates):]):
             card.setPixmap(QtGui.QPixmap())
             card.setText("No valid example")
+            caption.setText("")
 
     def refresh(self, update_thresholds=True):
         result = getattr(self.app, "pupil_classifier_result", None)
@@ -1367,17 +1386,13 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         self.histogram_ax.grid(True, linestyle=":", alpha=0.35)
 
         record = self._current_record
-        self.bouts = []
         if record is not None:
             times = np.asarray(record.get("eye_times", []), dtype=float)
             radius = np.asarray(record.get("radius", []), dtype=float)
             quality = np.asarray(record.get("quality", []), dtype=int)
             state = np.asarray(record.get("state_at_eye", []), dtype=int)
             n = min(times.size, radius.size, quality.size, state.size)
-            times, radius, quality, state = times[:n], radius[:n], quality[:n], state[:n]
-            candidate = (quality == 0) & np.isfinite(radius) & (radius <= self._preview_cutoffs[0]) & np.isin(state, [STATE_NREM, STATE_REM])
-            self.bouts = self._find_bouts(candidate, times, float(getattr(self.app, "min_sleep_state_sec", 20.0)))
-            self.bout_index = min(self.bout_index, max(len(self.bouts) - 1, 0))
+            times, radius = times[:n], radius[:n]
             self.radius_ax.plot(times, radius, color="tab:purple", linewidth=0.7)
             labels = ("REM", "NREM", "quiet wake")
             for idx, value in enumerate(self._preview_cutoffs):
@@ -1387,23 +1402,8 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
             self.radius_ax.set_ylabel("Pupil radius")
             self.radius_ax.grid(True, linestyle=":", alpha=0.35)
             self.radius_ax.legend(fontsize=7, frameon=False)
-            if self.bouts:
-                start_idx, end_idx = self.bouts[self.bout_index]
-                start, end = float(times[start_idx]), max(float(times[end_idx]), float(times[start_idx]) + 0.1)
-                self.radius_ax.axvspan(start, end, color="gold", alpha=0.25)
-                self.bout_label.setText(f"Candidate {self.bout_index + 1} of {len(self.bouts)}: {start:.1f}–{end:.1f} s")
-            else:
-                self.bout_label.setText("No sustained REM candidates in selected ExpID")
         else:
             self.radius_ax.set_title("No ExpID selected")
-            self.bout_label.setText("No candidate selected")
-        current_loaded = bool(record and str(record.get("exp_id", "")) == str(getattr(self.app, "expID", "")))
-        enabled = bool(self.bouts)
-        self.previous_bout_button.setEnabled(enabled)
-        self.next_bout_button.setEnabled(enabled)
-        self.open_video_button.setEnabled(enabled)
-        self.confirm_button.setEnabled(enabled and current_loaded)
-        self.reject_button.setEnabled(enabled and current_loaded)
         self.previous_exp_button.setEnabled(self.exp_combo.count() > 1)
         self.next_exp_button.setEnabled(self.exp_combo.count() > 1)
         cutoff_source = calibration.get("calibration_source", "")
@@ -1424,11 +1424,6 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
     def _move_exp(self, offset):
         if self.exp_combo.count():
             self.exp_combo.setCurrentIndex((self.exp_combo.currentIndex() + offset) % self.exp_combo.count())
-
-    def _move_bout(self, offset):
-        if self.bouts:
-            self.bout_index = (self.bout_index + offset) % len(self.bouts)
-            self.refresh(update_thresholds=False)
 
     def reset_thresholds(self):
         result = getattr(self.app, "pupil_classifier_result", {})
@@ -1452,24 +1447,123 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
             self.threshold_status.setStyleSheet("color: #176b2c; font-weight: bold;")
             self.refresh(update_thresholds=True)
 
-    def open_selected_video(self):
-        if not self.bouts or self._current_record is None:
-            return
-        start_idx, end_idx = self.bouts[self.bout_index]
-        times = np.asarray(self._current_record.get("eye_times", []), dtype=float)
-        if times.size:
-            self.app.show_pupil_video_review(
-                self._current_record.get("exp_id", ""),
-                float(times[start_idx]),
-                max(float(times[end_idx]), float(times[start_idx]) + 0.1),
-            )
 
-    def _review_rem(self, confirmed):
-        if not self.bouts or self._current_record is None:
+class SleepStateConfirmationDialog(QtWidgets.QWidget):
+    """Review EEG/pupil disagreements independently of calibration."""
+
+    def __init__(self, parent=None, app=None):
+        super().__init__(parent)
+        self.app = app if app is not None else parent
+        self.setWindowTitle("Sleep-state confirmation")
+        self.setMinimumSize(0, 0)
+        self._indices = np.array([], dtype=int)
+        self._position = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetFixedSize)
+        title = QLabel("Confirm EEG/pupil classifications for 10-second epochs")
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        navigation = QHBoxLayout()
+        self.previous_button = QPushButton("Previous disagreement")
+        self.previous_button.clicked.connect(lambda: self._move(-1))
+        navigation.addWidget(self.previous_button)
+        self.next_button = QPushButton("Next disagreement")
+        self.next_button.clicked.connect(lambda: self._move(1))
+        navigation.addWidget(self.next_button)
+        self.show_button = QPushButton("Show in main viewer")
+        self.show_button.clicked.connect(self._sync_selected)
+        navigation.addWidget(self.show_button)
+        navigation.addStretch(1)
+        layout.addLayout(navigation)
+
+        decisions = QHBoxLayout()
+        self.keep_eeg_button = QPushButton("Keep EEG")
+        self.keep_eeg_button.clicked.connect(lambda: self._decide("eeg"))
+        decisions.addWidget(self.keep_eeg_button)
+        self.keep_pupil_button = QPushButton("Keep pupil")
+        self.keep_pupil_button.clicked.connect(lambda: self._decide("pupil"))
+        decisions.addWidget(self.keep_pupil_button)
+        self.unassigned_button = QPushButton("Set unassigned")
+        self.unassigned_button.clicked.connect(lambda: self._decide("unassigned"))
+        decisions.addWidget(self.unassigned_button)
+        layout.addLayout(decisions)
+
+    def refresh(self):
+        result = getattr(self.app, "pupil_classifier_result", {})
+        disagreements = np.asarray(result.get("combined_disagreement_epoch", []), dtype=bool) if isinstance(result, dict) else np.array([], dtype=bool)
+        self._indices = np.flatnonzero(disagreements)
+        self._position = min(self._position, max(self._indices.size - 1, 0))
+        enabled = bool(self._indices.size)
+        for button in (self.previous_button, self.next_button, self.show_button,
+                       self.keep_eeg_button, self.keep_pupil_button, self.unassigned_button):
+            button.setEnabled(enabled)
+        if enabled:
+            self._update_summary(sync=True)
+        else:
+            self.summary.setText("No EEG/pupil disagreements require confirmation.")
+
+    def _selected_index(self):
+        if not self._indices.size:
+            return None
+        return int(self._indices[min(self._position, self._indices.size - 1)])
+
+    def _update_summary(self, sync=False):
+        idx = self._selected_index()
+        result = getattr(self.app, "pupil_classifier_result", {})
+        times = np.asarray(getattr(self.app, "epoch_t", []), dtype=float)
+        eeg = np.asarray(result.get("eeg_state_epoch", []), dtype=int)
+        pupil = np.asarray(result.get("pupil_only_state_epoch", []), dtype=int)
+        combined = np.asarray(result.get("reviewed_combined_state_epoch", result.get("combined_state_epoch", [])), dtype=int)
+        labels = {0: "active wake", 1: "quiet wake", 2: "NREM", 3: "REM", -1: "unassigned"}
+        if idx is None or idx >= times.size or idx >= eeg.size or idx >= pupil.size or idx >= combined.size:
+            self.summary.setText("Selected disagreement data are unavailable.")
             return
-        start_idx, end_idx = self.bouts[self.bout_index]
-        if self.app.record_pupil_review_decision(str(self._current_record.get("exp_id", "")), start_idx, end_idx, confirmed):
-            self.refresh(update_thresholds=False)
+        decision = next((d for d in getattr(self.app, "pupil_review_decisions", []) if d.get("epoch_index") == idx), None)
+        decision_text = f" | decision: {decision.get('source')}" if decision else " | not reviewed"
+        movement_text = ""
+        movement_t = np.asarray(getattr(self.app, "state_10hz_t", []), dtype=float)
+        wheel_active = np.asarray(result.get("pupil_wheel_active_10hz", []), dtype=bool)
+        face_motion = np.asarray(result.get("pupil_face_motion_10hz", []), dtype=bool)
+        if movement_t.size and (wheel_active.size == movement_t.size or face_motion.size == movement_t.size):
+            movement_idx = int(np.argmin(np.abs(movement_t - times[idx])))
+            sources = []
+            if movement_idx < wheel_active.size and wheel_active[movement_idx]:
+                sources.append("wheel")
+            if movement_idx < face_motion.size and face_motion[movement_idx]:
+                sources.append("face motion")
+            movement_text = " | pupil movement: " + (", ".join(sources) if sources else "none")
+        self.summary.setText(
+            f"Disagreement {self._position + 1}/{self._indices.size} | epoch {times[idx]:.2f} s | "
+            f"EEG: {labels.get(int(eeg[idx]), str(int(eeg[idx])))} | "
+            f"Pupil: {labels.get(int(pupil[idx]), str(int(pupil[idx])))} | "
+            f"current: {labels.get(int(combined[idx]), str(int(combined[idx])))}"
+            f"{movement_text}{decision_text}"
+        )
+        if sync:
+            self._sync_selected()
+
+    def _sync_selected(self):
+        idx = self._selected_index()
+        times = np.asarray(getattr(self.app, "epoch_t", []), dtype=float)
+        if idx is not None and idx < times.size:
+            self.app.show_review_epoch(float(times[idx]))
+
+    def _move(self, offset):
+        if self._indices.size:
+            self._position = (self._position + int(offset)) % self._indices.size
+            self._update_summary(sync=True)
+
+    def _decide(self, source):
+        idx = self._selected_index()
+        if idx is not None and self.app.record_epoch_review_decision(idx, source):
+            self._move(1)
 
 
 class NREMPupilReviewDialog(QtWidgets.QDialog):
@@ -2028,6 +2122,10 @@ class VideoAnalysisApp(QMainWindow):
         self.slider.setEnabled(False)
         self.slider.valueChanged.connect(self.updateFrame)
         sliderRow.addWidget(self.slider)
+        self.currentStateLabel = QLabel("Sleep state: —")
+        self.currentStateLabel.setMinimumWidth(150)
+        self.currentStateLabel.setToolTip("Sleep state associated with the current timeline timestamp")
+        sliderRow.addWidget(self.currentStateLabel)
         controlsLayout.addLayout(sliderRow)
 
         selectionRow = QHBoxLayout()
@@ -2202,7 +2300,7 @@ class VideoAnalysisApp(QMainWindow):
         modeRow2.addWidget(self.pupilClassifierButton)
 
         self.classificationModeCombo = QComboBox()
-        self.classificationModeCombo.addItems(["EEG/EMG", "Pupil-only"])
+        self.classificationModeCombo.addItems(["EEG/EMG", "Pupil-only", "Combined", "Reviewed combined"])
         self.classificationModeCombo.setEnabled(False)
         self.classificationModeCombo.currentIndexChanged.connect(self._on_classification_mode_changed)
         modeRow2.addWidget(self.classificationModeCombo)
@@ -2728,7 +2826,7 @@ class VideoAnalysisApp(QMainWindow):
         self.state_10hz_t = np.asarray(sleep_state['state_10hz_t'], dtype=float)
         self.classification_mode = str(sleep_state.get("classification_mode", "eeg_emg"))
         # Older files may contain the former non-destructive pupil-addon mode.
-        if self.classification_mode not in {"eeg_emg", "pupil_only"}:
+        if self.classification_mode not in {"eeg_emg", "pupil_only", "combined", "reviewed_combined"}:
             self.classification_mode = "eeg_emg"
         archived_epoch = sleep_state.get("eeg_emg_state_epoch")
         archived_10hz = sleep_state.get("eeg_emg_state_10hz")
@@ -2760,7 +2858,7 @@ class VideoAnalysisApp(QMainWindow):
                 self.pupil_classifier_result.get("pupil_only_state_epoch") is not None
                 and self.pupil_classifier_result.get("pupil_only_state_10hz") is not None
             )
-            if has_saved_cutoffs and not has_pupil_only_result:
+            if has_saved_cutoffs and (not has_pupil_only_result or "combined_state_epoch" not in self.pupil_classifier_result):
                 try:
                     self.pupil_classifier_result.update(
                         self._classify_current_pupil_result(self.pupil_classifier_calibration)
@@ -3200,6 +3298,30 @@ class VideoAnalysisApp(QMainWindow):
         idx = max(0, min(idx, self.total_frames - 1))
         self.slider.setValue(idx)
 
+    def _update_current_state_label(self, timestamp):
+        """Show the sleep state nearest to the current timeline timestamp."""
+        state_times = np.asarray(getattr(self, "state_10hz_t", []), dtype=float)
+        states = np.asarray(getattr(self, "state_10hz", []), dtype=int)
+        n = min(state_times.size, states.size)
+        if n == 0 or not np.isfinite(timestamp):
+            state_text = "—"
+        else:
+            valid_times = state_times[:n]
+            index = int(np.nanargmin(np.abs(valid_times - float(timestamp))))
+            state_value = int(states[index])
+            labels = self.state_label_map or {}
+            state_text = labels.get(state_value, labels.get(str(state_value)))
+            if state_text is None:
+                state_text = {
+                    STATE_UNASSIGNED: "unassigned",
+                    STATE_ACTIVE_WAKE: "active wake",
+                    STATE_QUIET_WAKE: "quiet wake",
+                    STATE_NREM: "NREM",
+                    STATE_REM: "REM",
+                }.get(state_value, f"State {state_value}")
+
+        self.currentStateLabel.setText(f"Sleep state: {state_text}")
+
     # -----------------------------
     # Video overlay
     # -----------------------------
@@ -3449,6 +3571,7 @@ class VideoAnalysisApp(QMainWindow):
         last = start_total
 
         t = self._current_time()
+        self._update_current_state_label(t)
         now = time.perf_counter()
         timings.append(("time_lookup", now - last))
         last = now
@@ -4716,13 +4839,13 @@ class VideoAnalysisApp(QMainWindow):
             self.pupilClassifierButton.setEnabled(loaded)
         if hasattr(self, "classificationModeCombo"):
             self.classificationModeCombo.blockSignals(True)
-            mode_index = {"eeg_emg": 0, "pupil_only": 1}.get(self.classification_mode, 0)
+            mode_index = {"eeg_emg": 0, "pupil_only": 1, "combined": 2, "reviewed_combined": 3}.get(self.classification_mode, 0)
             self.classificationModeCombo.setCurrentIndex(mode_index)
             self.classificationModeCombo.blockSignals(False)
             self.classificationModeCombo.setEnabled(loaded)
 
     def _pupil_context_state_arrays(self):
-        if self.classification_mode == "pupil_only" and self.eeg_emg_state_epoch is not None and self.eeg_emg_state_10hz is not None:
+        if self.classification_mode in {"pupil_only", "combined", "reviewed_combined"} and self.eeg_emg_state_epoch is not None and self.eeg_emg_state_10hz is not None:
             return self.eeg_emg_state_epoch, self.eeg_emg_state_10hz
         return self.state_epoch, self.state_10hz
 
@@ -4795,6 +4918,31 @@ class VideoAnalysisApp(QMainWindow):
             "state_epoch": np.asarray(state.get("state_epoch", []), dtype=int),
         }
 
+    def _build_pooled_pupil_arrays(self, records):
+        """Build pooled calibration samples with provenance for every ExpID."""
+        pooled = {key: [] for key in ("radius", "velocity", "state_labels", "times", "exp_ids", "quality")}
+        for record in records:
+            combined = combine_pupil_radius(
+                record["eye_times"],
+                np.asarray(record["left"].get("radius", []), dtype=float),
+                np.asarray(record["right"].get("radius", []), dtype=float),
+            )
+            times = np.asarray(record["eye_times"], dtype=float)
+            pooled["radius"].append(combined["radius"])
+            pooled["velocity"].append(combined["velocity"])
+            pooled["times"].append(times)
+            pooled["exp_ids"].append(np.full(times.size, str(record.get("exp_id", "")), dtype=object))
+            pooled["quality"].append(combined["quality"])
+            state = record["state"]
+            pooled["state_labels"].append(self._state_at_eye_times(
+                times, state.get("state_10hz_t", []), state.get("state_10hz", [])
+            ))
+        output = {}
+        for key, values in pooled.items():
+            dtype = object if key == "exp_ids" else (np.int8 if key == "quality" or key == "state_labels" else float)
+            output[key] = np.concatenate(values) if values else np.array([], dtype=dtype)
+        return output
+
     def _classify_current_pupil_result(self, calibration):
         context_epoch, context_10hz = self._pupil_context_state_arrays()
         result = classify_pupil_sleep(
@@ -4827,8 +4975,22 @@ class VideoAnalysisApp(QMainWindow):
         )
         result["pupil_only_state_10hz"] = pupil_only["state_10hz"]
         result["pupil_only_state_epoch"] = pupil_only["state_epoch"]
+        eeg_epoch = np.asarray(self.eeg_emg_state_epoch if self.eeg_emg_state_epoch is not None else self.state_epoch, dtype=np.int8)
+        fusion = combine_epoch_states(eeg_epoch, pupil_only["state_epoch"])
+        result["eeg_state_epoch"] = eeg_epoch.copy()
+        result["combined_state_epoch"] = fusion["state"]
+        result["combined_disagreement_epoch"] = fusion["disagreement"]
+        result["combined_needs_review_epoch"] = fusion["needs_review"]
+        result["reviewed_combined_state_epoch"] = fusion["state"].copy()
+        if self.state_epoch_t.size and self.state_10hz_t.size:
+            combined_10hz = interp1d(self.state_epoch_t, fusion["state"], kind="nearest", bounds_error=False, fill_value=(fusion["state"][0], fusion["state"][-1]))(self.state_10hz_t).astype(np.int8)
+            result["combined_state_10hz"] = combined_10hz
+            result["reviewed_combined_state_10hz"] = combined_10hz.copy()
         result["pupil_only_confidence_10hz"] = pupil_only["confidence_10hz"]
         result["pupil_only_quality_10hz"] = pupil_only["quality_10hz"]
+        result["pupil_wheel_active_10hz"] = pupil_only["wheel_active_10hz"]
+        result["pupil_face_motion_10hz"] = pupil_only["face_motion_10hz"]
+        result["pupil_movement_flag_10hz"] = pupil_only["movement_flag_10hz"]
         result["pupil_only_unassigned_reason_10hz"] = pupil_only["unassigned_reason_10hz"]
         result["rem_candidate_eye"] = pupil_only["rem_candidate_eye"]
         result["radius_band"] = pupil_only["radius_band"]
@@ -4913,33 +5075,13 @@ class VideoAnalysisApp(QMainWindow):
             QMessageBox.warning(self, "Pupil addon", "No pupil-radius data are available.")
             return False
 
-        pooled_radius = []
-        pooled_velocity = []
-        pooled_states = []
-        pooled_times = []
-        pooled_exp_ids = []
-        pooled_quality = []
-        for record in records:
-            combined = combine_pupil_radius(
-                record["eye_times"],
-                np.asarray(record["left"].get("radius", []), dtype=float),
-                np.asarray(record["right"].get("radius", []), dtype=float),
-            )
-            pooled_radius.append(combined["radius"])
-            pooled_velocity.append(combined["velocity"])
-            pooled_times.append(np.asarray(record["eye_times"], dtype=float))
-            pooled_exp_ids.append(np.full(combined["radius"].size, str(record.get("exp_id", "")), dtype=object))
-            pooled_quality.append(combined["quality"])
-            state = record["state"]
-            pooled_states.append(self._state_at_eye_times(
-                record["eye_times"], state.get("state_10hz_t", []), state.get("state_10hz", [])
-            ))
-        pooled_radius = np.concatenate(pooled_radius) if pooled_radius else np.array([], dtype=float)
-        pooled_velocity = np.concatenate(pooled_velocity) if pooled_velocity else np.array([], dtype=float)
-        pooled_states = np.concatenate(pooled_states) if pooled_states else np.array([], dtype=int)
-        pooled_times = np.concatenate(pooled_times) if pooled_times else np.array([], dtype=float)
-        pooled_exp_ids = np.concatenate(pooled_exp_ids) if pooled_exp_ids else np.array([], dtype=object)
-        pooled_quality = np.concatenate(pooled_quality) if pooled_quality else np.array([], dtype=np.int8)
+        pooled = self._build_pooled_pupil_arrays(records)
+        pooled_radius = pooled["radius"]
+        pooled_velocity = pooled["velocity"]
+        pooled_states = pooled["state_labels"]
+        pooled_times = pooled["times"]
+        pooled_exp_ids = pooled["exp_ids"]
+        pooled_quality = pooled["quality"]
         try:
             calibration = build_pupil_calibration(
                 pooled_radius,
@@ -5120,6 +5262,8 @@ class VideoAnalysisApp(QMainWindow):
                 self._state_dirty = True
                 self._update_save_button_state()
             self._last_pupil_calibration_save_count = saved_count
+            if self._pupil_addon_review_dialog is not None:
+                self._pupil_addon_review_dialog.confirmation_panel.refresh()
             return True
         except Exception as exc:
             QMessageBox.warning(self, "Pupil cut-offs", f"Could not apply and save state cut-offs:\n{exc}")
@@ -5254,26 +5398,55 @@ class VideoAnalysisApp(QMainWindow):
             self._pupil_video_review_window = PupilVideoReviewWindow(self)
         self._pupil_video_review_window.select_bout(exp_id, start_time, end_time)
 
+    def show_sleep_state_confirmation_dialog(self):
+        if not isinstance(self.pupil_classifier_result, dict):
+            QMessageBox.information(self, "Sleep-state confirmation", "Run the pupil addon first.")
+            return
+        if self._pupil_addon_review_dialog is None:
+            self.show_pupil_addon_review_dialog()
+        dialog = self._pupil_addon_review_dialog
+        dialog.confirmation_panel.refresh()
+        dialog.tabs.setCurrentWidget(dialog.confirmation_panel)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def show_pupil_addon_review_dialog(self):
         if not isinstance(self.pupil_classifier_result, dict):
             QMessageBox.warning(self, "Pupil addon", "Run the pupil addon first.")
             return
-        if not self.pupil_review_records:
-            exp_ids = self.pupil_classifier_result.get("calibration", {}).get("exp_ids", [])
-            if exp_ids:
-                try:
-                    records = self._load_nrem_pupil_group(exp_ids)
-                    calibration = self.pupil_classifier_result.get("calibration", {})
-                    self.pupil_review_records = [
-                        self._make_pupil_review_record(record, calibration, self.pupil_classifier_result)
-                        for record in records
-                    ]
-                except Exception:
-                    # Keep the current-ExpID fallback available for legacy/incomplete files.
-                    self.pupil_review_records = []
+        exp_ids = self.pupil_classifier_result.get("calibration", {}).get("exp_ids", [])
+        if exp_ids:
+            try:
+                records = self._load_nrem_pupil_group(exp_ids)
+                calibration = self.pupil_classifier_result.get("calibration", {})
+                self.pupil_review_records = [
+                    self._make_pupil_review_record(record, calibration, self.pupil_classifier_result)
+                    for record in records
+                ]
+                pooled = self._build_pooled_pupil_arrays(records)
+                result = self.pupil_classifier_result
+                lengths = [np.asarray(result.get("pooled_" + key, [])).size for key in ("radius", "velocity", "state_labels", "times", "exp_ids", "quality")]
+                saved_exp_ids = {str(value) for value in np.asarray(result.get("pooled_exp_ids", []), dtype=object)}
+                requested_exp_ids = {str(value) for value in exp_ids}
+                needs_pool_rebuild = (
+                    not lengths or len(set(lengths)) != 1 or lengths[0] == 0
+                    or saved_exp_ids != requested_exp_ids
+                )
+                if needs_pool_rebuild:
+                    result["pooled_radius"] = pooled["radius"]
+                    result["pooled_velocity"] = pooled["velocity"]
+                    result["pooled_state_labels"] = pooled["state_labels"]
+                    result["pooled_times"] = pooled["times"]
+                    result["pooled_exp_ids"] = pooled["exp_ids"]
+                    result["pooled_quality"] = pooled["quality"]
+            except Exception:
+                # Keep the current-ExpID fallback available for incomplete files.
+                self.pupil_review_records = []
         if self._pupil_addon_review_dialog is None:
             self._pupil_addon_review_dialog = PupilAddonReviewDialog(self)
         self._pupil_addon_review_dialog.refresh()
+        self._pupil_addon_review_dialog.confirmation_panel.refresh()
         self._pupil_addon_review_dialog.show()
         self._pupil_addon_review_dialog.raise_()
         self._pupil_addon_review_dialog.activateWindow()
@@ -5285,12 +5458,79 @@ class VideoAnalysisApp(QMainWindow):
             self.restore_eeg_emg_classification()
             return
         if not isinstance(self.pupil_classifier_result, dict):
-            QMessageBox.information(self, "Classification mode", "Run the pupil addon first, then select Pupil-only.")
+            QMessageBox.information(self, "Classification mode", "Run the pupil addon first, then select a pupil or combined mode.")
             self.classificationModeCombo.blockSignals(True)
             self.classificationModeCombo.setCurrentIndex(0)
             self.classificationModeCombo.blockSignals(False)
             return
-        self.apply_pupil_only_classification()
+        if int(index) == 1:
+            self.apply_pupil_only_classification()
+        elif int(index) == 2:
+            self.apply_combined_classification()
+        else:
+            self.apply_reviewed_combined_classification()
+
+    def apply_combined_classification(self):
+        result = self.pupil_classifier_result if isinstance(self.pupil_classifier_result, dict) else {}
+        epoch = result.get("combined_state_epoch")
+        hz = result.get("combined_state_10hz")
+        if epoch is None or hz is None:
+            QMessageBox.warning(self, "Combined classification", "Run the pupil addon first.")
+            return False
+        self.state_epoch = np.asarray(epoch, dtype=np.int8).copy()
+        self.state_10hz = np.asarray(hz, dtype=np.int8).copy()
+        self.classification_mode = "combined"
+        self._state_dirty = True
+        self._update_pupil_scoring_controls()
+        self._update_state_axis_only()
+        self._update_save_button_state()
+        return True
+
+    def apply_reviewed_combined_classification(self):
+        result = self.pupil_classifier_result if isinstance(self.pupil_classifier_result, dict) else {}
+        epoch = result.get("reviewed_combined_state_epoch")
+        hz = result.get("reviewed_combined_state_10hz")
+        if epoch is None or hz is None:
+            return self.apply_combined_classification()
+        self.state_epoch = np.asarray(epoch, dtype=np.int8).copy()
+        self.state_10hz = np.asarray(hz, dtype=np.int8).copy()
+        self.classification_mode = "reviewed_combined"
+        self._state_dirty = True
+        self._update_pupil_scoring_controls()
+        self._update_state_axis_only()
+        self._update_save_button_state()
+        return True
+
+    def show_review_epoch(self, timestamp):
+        if not self.loaded or self.emg_rms_10hz_t.size == 0:
+            return
+        idx = int(np.argmin(np.abs(self.emg_rms_10hz_t - float(timestamp))))
+        self.slider.setValue(max(0, min(idx, self.total_frames - 1)))
+        self.updateFrame()
+
+    def record_epoch_review_decision(self, epoch_index, source):
+        result = self.pupil_classifier_result
+        if not isinstance(result, dict):
+            return False
+        eeg = np.asarray(result.get("eeg_state_epoch", []), dtype=np.int8)
+        pupil = np.asarray(result.get("pupil_only_state_epoch", []), dtype=np.int8)
+        combined = np.asarray(result.get("reviewed_combined_state_epoch", result.get("combined_state_epoch", [])), dtype=np.int8).copy()
+        idx = int(epoch_index)
+        if idx < 0 or idx >= combined.size or idx >= eeg.size or idx >= pupil.size:
+            return False
+        values = {"eeg": int(eeg[idx]), "pupil": int(pupil[idx]), "unassigned": STATE_UNASSIGNED}
+        if source not in values:
+            return False
+        combined[idx] = values[source]
+        result["reviewed_combined_state_epoch"] = combined
+        if self.state_epoch_t.size and self.state_10hz_t.size:
+            result["reviewed_combined_state_10hz"] = interp1d(self.state_epoch_t, combined, kind="nearest", bounds_error=False, fill_value=(combined[0], combined[-1]))(self.state_10hz_t).astype(np.int8)
+        decisions = [d for d in self.pupil_review_decisions if d.get("epoch_index") != idx]
+        decisions.append({"epoch_index": idx, "epoch_time": float(self.epoch_t[idx]) if idx < self.epoch_t.size else float("nan"), "source": source, "state": int(combined[idx])})
+        self.pupil_review_decisions = decisions
+        result["review_decisions"] = list(decisions)
+        self.apply_reviewed_combined_classification()
+        return True
 
     def apply_pupil_only_classification(self):
         if not isinstance(self.pupil_classifier_result, dict):

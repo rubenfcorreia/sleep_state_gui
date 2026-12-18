@@ -540,6 +540,20 @@ def _epoch_mode(values, times, epoch_times, epoch_len_sec):
     return output
 
 
+def combine_epoch_states(eeg_state, pupil_state):
+    """Conservatively fuse aligned EEG/EMG and pupil epoch labels."""
+    eeg = _as_1d(eeg_state, dtype=int)
+    pupil = _as_1d(pupil_state, dtype=int)
+    n = min(eeg.size, pupil.size)
+    eeg, pupil = eeg[:n], pupil[:n]
+    combined = np.full(n, PUPIL_UNKNOWN, dtype=np.int8)
+    agreement = (eeg == pupil) & (eeg >= 0)
+    combined[agreement] = eeg[agreement].astype(np.int8)
+    disagreement = (eeg >= 0) & (pupil >= 0) & (eeg != pupil)
+    return {"state": combined, "agreement": agreement,
+            "disagreement": disagreement, "needs_review": combined == PUPIL_UNKNOWN}
+
+
 def classify_pupil_only(
     eye_times,
     left_radius,
@@ -557,7 +571,12 @@ def classify_pupil_only(
     min_sleep_state_sec=20.0,
     epoch_len_sec=10.0,
 ):
-    """Classify pupil plus behavioral evidence without EEG/EMG state input."""
+    """Classify pupil evidence without EEG/EMG state input.
+
+    Wheel locomotion can assign pupil-only active wake. Face motion is exposed
+    as movement/conflict evidence and blocks automatic REM, but does not by
+    itself assign active wake.
+    """
     combined = combine_pupil_radius(eye_times, left_radius, right_radius)
     eye_times = _as_1d(eye_times)
     epoch_t = _as_1d(epoch_t)
@@ -586,10 +605,17 @@ def classify_pupil_only(
     face_motion_threshold = float(face_motion_threshold) if face_motion_threshold is not None and np.isfinite(face_motion_threshold) else np.nan
     wheel_at_eye = _nearest_resample(wheel_t, wheel, eye_times, fill_value=np.nan) if wheel_t.size and wheel.size else np.full(eye_times.size, np.nan)
     face_at_eye = _nearest_resample(face_motion_t, face_motion, eye_times, fill_value=np.nan) if face_motion_t.size and face_motion.size else np.full(eye_times.size, np.nan)
-    active_wake = (
-        (np.isfinite(wheel_at_eye) & (wheel_at_eye > float(locomotion_threshold)))
-        | (np.isfinite(face_at_eye) & np.isfinite(face_motion_threshold) & (face_at_eye >= face_motion_threshold))
+    wheel_active = np.isfinite(wheel_at_eye) & (wheel_at_eye > float(locomotion_threshold))
+    face_motion_detected = (
+        np.isfinite(face_at_eye)
+        & np.isfinite(face_motion_threshold)
+        & (face_at_eye >= face_motion_threshold)
     )
+    movement_flag = wheel_active | face_motion_detected
+    # Wheel locomotion is the pupil-only active-wake evidence. Face motion is
+    # retained as a movement/conflict flag and prevents automatic REM, but does
+    # not by itself convert a pupil state to active wake.
+    active_wake = wheel_active
 
     min_frames = max(1, int(np.ceil(float(min_sleep_state_sec) * 10.0)))
     phasic = valid & np.isfinite(velocity) & np.isfinite(velocity_threshold) & (np.abs(velocity) >= velocity_threshold)
@@ -609,6 +635,9 @@ def classify_pupil_only(
     state_10hz = _nearest_resample(eye_times, state_eye, target_t, fill_value=PUPIL_UNKNOWN).astype(np.int8)
     quality_10hz = _nearest_resample(eye_times, quality, target_t, fill_value=QUALITY_MISSING).astype(np.int8)
     active_10hz = _nearest_resample(eye_times, active_wake.astype(np.int8), target_t, fill_value=0).astype(bool)
+    wheel_active_10hz = active_10hz.copy()
+    face_motion_10hz = _nearest_resample(eye_times, face_motion_detected.astype(np.int8), target_t, fill_value=0).astype(bool)
+    movement_flag_10hz = _nearest_resample(eye_times, movement_flag.astype(np.int8), target_t, fill_value=0).astype(bool)
     rem_10hz = _nearest_resample(eye_times, rem_candidate.astype(np.int8), target_t, fill_value=0).astype(bool)
     state_10hz[active_10hz] = PUPIL_ACTIVE_WAKE
     state_10hz[rem_10hz] = PUPIL_REM
@@ -638,6 +667,13 @@ def classify_pupil_only(
         "valid_mask": valid,
         "radius_band": bands,
         "active_wake_eye": active_wake,
+        "wheel_active_eye": wheel_active,
+        "face_motion_eye": face_motion_detected,
+        "movement_flag_eye": movement_flag,
+        "active_wake_10hz": active_10hz,
+        "wheel_active_10hz": wheel_active_10hz,
+        "face_motion_10hz": face_motion_10hz,
+        "movement_flag_10hz": movement_flag_10hz,
         "rem_candidate_eye": rem_candidate,
         "calibration": dict(calibration),
         "analysis_version": 4,
