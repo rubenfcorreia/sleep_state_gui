@@ -1036,7 +1036,7 @@ class PupilVideoReviewWindow(QtWidgets.QDialog):
         self._show_frame()
 
 class PupilAddonReviewDialog(QtWidgets.QDialog):
-    """Compact pooled pupil-threshold calibration and optional bout review."""
+    """Compact pooled pupil-threshold calibration window."""
 
     BAND_LABELS = ("small", "medium", "large", "extra-large")
     BAND_COLORS = ("#355CDE", "#F0A202", "#E56B1F", "#C62828")
@@ -1044,9 +1044,8 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.app = parent
-        self.setWindowTitle("Pupil cut-off review")
+        self.setWindowTitle("Pupil calibration")
         self.setMinimumSize(0, 0)
-        self._tab_sizes = {0: (1040, 760), 1: (720, 240)}
         self._updating = False
         self._drag_kind = None
         self._selected_cutoff_index = 0
@@ -1057,15 +1056,6 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
         self._example_cache = {}
 
         layout = QVBoxLayout(self)
-        self.tabs = QTabWidget()
-        self.tabs.setMinimumSize(0, 0)
-        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        layout.addWidget(self.tabs)
-        calibration_page = QWidget()
-        calibration_page.setMinimumSize(0, 0)
-        calibration_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        calibration_layout = QVBoxLayout(calibration_page)
-        layout = calibration_layout
         top = QHBoxLayout()
         top.addWidget(QLabel("Selected ExpID:"))
         self.exp_combo = QComboBox()
@@ -1149,18 +1139,10 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
 
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setMaximumWidth(740)
         layout.addWidget(self.summary)
 
-        self.confirmation_panel = SleepStateConfirmationDialog(self, app=self.app)
-        self.tabs.addTab(calibration_page, "Calibration")
-        self.tabs.addTab(self.confirmation_panel, "Sleep-state confirmation")
-        self.tabs.currentChanged.connect(self._resize_for_tab)
-        self.resize(*self._tab_sizes[0])
-
-    def _resize_for_tab(self, index):
-        width, height = self._tab_sizes.get(int(index), self._tab_sizes[0])
-        self.setMinimumSize(0, 0)
-        self.resize(int(width), int(height))
+        self.resize(1040, 760)
 
     def _set_controls(self, cutoffs):
         values = np.asarray(cutoffs, dtype=float).reshape(-1)
@@ -1448,6 +1430,183 @@ class PupilAddonReviewDialog(QtWidgets.QDialog):
             self.refresh(update_thresholds=True)
 
 
+class SleepStateReviewDialog(QtWidgets.QDialog):
+    """Review EEG/pupil disagreements and then resolve unassigned epochs."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.app = parent
+        self.setWindowTitle("Sleep-state review")
+        self.setMinimumSize(0, 0)
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        self.confirmation_panel = SleepStateConfirmationDialog(self, app=self.app)
+        self.unassigned_panel = UnassignedStateReviewWidget(self, app=self.app)
+        self.tabs.addTab(self.confirmation_panel, "Disagreements")
+        self.tabs.addTab(self.unassigned_panel, "Unassigned states")
+        self.tabs.setMinimumSize(0, 0)
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        layout.addWidget(self.tabs)
+        self.setFixedSize(780, 260)
+
+    def refresh(self):
+        self.confirmation_panel.refresh()
+        complete = self.confirmation_panel.review_complete()
+        self.tabs.setTabEnabled(1, complete)
+        self.unassigned_panel.refresh(complete)
+        if not complete and self.tabs.currentIndex() == 1:
+            self.tabs.setCurrentIndex(0)
+
+
+class UnassignedStateReviewWidget(QtWidgets.QWidget):
+    """Resolve all combined-unassigned epochs after disagreement review."""
+
+    def __init__(self, parent=None, app=None):
+        super().__init__(parent)
+        self.app = app if app is not None else parent
+        self._indices = np.array([], dtype=int)
+        self._position = 0
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setMaximumWidth(740)
+        layout.addWidget(self.summary)
+
+        navigation = QHBoxLayout()
+        self.previous_button = QPushButton("Previous unassigned")
+        self.previous_button.clicked.connect(lambda: self._move(-1))
+        navigation.addWidget(self.previous_button)
+        self.next_button = QPushButton("Next unassigned")
+        self.next_button.clicked.connect(lambda: self._move(1))
+        navigation.addWidget(self.next_button)
+        self.show_button = QPushButton("Show in main viewer")
+        self.show_button.clicked.connect(self._sync_selected)
+        navigation.addWidget(self.show_button)
+        navigation.addStretch(1)
+        layout.addLayout(navigation)
+
+        decisions = QHBoxLayout()
+        self.use_eeg_button = QPushButton("Use EEG")
+        self.use_eeg_button.clicked.connect(lambda: self._decide("eeg"))
+        decisions.addWidget(self.use_eeg_button)
+        self.use_pupil_button = QPushButton("Use pupil")
+        self.use_pupil_button.clicked.connect(lambda: self._decide("pupil"))
+        decisions.addWidget(self.use_pupil_button)
+        for label, state in (
+            ("REM", STATE_REM),
+            ("NREM", STATE_NREM),
+            ("Quiet wake", STATE_QUIET_WAKE),
+            ("Active wake", STATE_ACTIVE_WAKE),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, value=state: self._decide("manual", value))
+            decisions.addWidget(button)
+            setattr(self, f"{label.lower().replace(' ', '_')}_button", button)
+        self.keep_unassigned_button = QPushButton("Keep unassigned")
+        self.keep_unassigned_button.clicked.connect(lambda: self._decide("unassigned"))
+        decisions.addWidget(self.keep_unassigned_button)
+        layout.addLayout(decisions)
+
+    def refresh(self, disagreements_complete=True):
+        result = getattr(self.app, "pupil_classifier_result", {})
+        if not disagreements_complete:
+            self._indices = np.array([], dtype=int)
+            self.summary.setText("Review all disagreements before resolving unassigned states.")
+            self._set_enabled(False)
+            return
+        combined = np.asarray(
+            result.get("reviewed_combined_state_epoch", result.get("combined_state_epoch", [])),
+            dtype=np.int8,
+        ) if isinstance(result, dict) else np.array([], dtype=np.int8)
+        self._indices = np.flatnonzero(combined == STATE_UNASSIGNED)
+        self._position = min(self._position, max(self._indices.size - 1, 0))
+        enabled = bool(self._indices.size)
+        self._set_enabled(enabled)
+        if enabled:
+            self._update_summary(sync=True)
+        else:
+            self.summary.setText("No unassigned sleep-state epochs require review.")
+
+    def _set_enabled(self, enabled):
+        for button in (
+            self.previous_button, self.next_button, self.show_button,
+            self.use_eeg_button, self.use_pupil_button,
+            self.rem_button, self.nrem_button, self.quiet_wake_button,
+            self.active_wake_button, self.keep_unassigned_button,
+        ):
+            button.setEnabled(bool(enabled))
+
+    def _selected_index(self):
+        if not self._indices.size:
+            return None
+        return int(self._indices[min(self._position, self._indices.size - 1)])
+
+    def _update_summary(self, sync=False):
+        idx = self._selected_index()
+        result = getattr(self.app, "pupil_classifier_result", {})
+        times = np.asarray(getattr(self.app, "epoch_t", []), dtype=float)
+        eeg = np.asarray(result.get("eeg_state_epoch", []), dtype=np.int8)
+        pupil = np.asarray(result.get("pupil_only_state_epoch", []), dtype=np.int8)
+        combined = np.asarray(
+            result.get("reviewed_combined_state_epoch", result.get("combined_state_epoch", [])),
+            dtype=np.int8,
+        )
+        labels = {
+            STATE_ACTIVE_WAKE: "active wake",
+            STATE_QUIET_WAKE: "quiet wake",
+            STATE_NREM: "NREM",
+            STATE_REM: "REM",
+            STATE_UNASSIGNED: "unassigned",
+        }
+        if idx is None or idx >= times.size or idx >= eeg.size or idx >= pupil.size or idx >= combined.size:
+            self.summary.setText("Selected unassigned data are unavailable.")
+            return
+        reason = "unknown"
+        reasons = np.asarray(result.get("pupil_only_unassigned_reason_10hz", []), dtype=object)
+        state_times = np.asarray(getattr(self.app, "state_10hz_t", []), dtype=float)
+        if reasons.size and state_times.size:
+            reason_idx = int(np.argmin(np.abs(state_times - times[idx])))
+            if reason_idx < reasons.size and str(reasons[reason_idx]):
+                reason = str(reasons[reason_idx])
+        decision = next(
+            (d for d in getattr(self.app, "pupil_review_decisions", [])
+             if d.get("epoch_index") == idx),
+            None,
+        )
+        decision_text = f" | decision: {decision.get('source')}" if decision else " | not reviewed"
+        self.summary.setText(
+            f"Unassigned {self._position + 1}/{self._indices.size} | epoch {times[idx]:.2f} s | "
+            f"EEG: {labels.get(int(eeg[idx]), str(int(eeg[idx])))} | "
+            f"Pupil: {labels.get(int(pupil[idx]), str(int(pupil[idx])))} | "
+            f"current: {labels.get(int(combined[idx]), str(int(combined[idx])))} | "
+            f"reason: {reason}{decision_text}"
+        )
+        self.use_eeg_button.setEnabled(int(eeg[idx]) != STATE_UNASSIGNED)
+        self.use_pupil_button.setEnabled(int(pupil[idx]) != STATE_UNASSIGNED)
+        if sync:
+            self._sync_selected()
+
+    def _sync_selected(self):
+        idx = self._selected_index()
+        times = np.asarray(getattr(self.app, "epoch_t", []), dtype=float)
+        if idx is not None and idx < times.size:
+            self.app.show_review_epoch(float(times[idx]))
+
+    def _move(self, offset):
+        if self._indices.size:
+            self._position = (self._position + int(offset)) % self._indices.size
+            self._update_summary(sync=True)
+
+    def _decide(self, source, state=None):
+        idx = self._selected_index()
+        if idx is not None and self.app.record_epoch_review_decision(idx, source, state=state):
+            review_window = self.parent()
+            if hasattr(review_window, "refresh"):
+                review_window.refresh()
+
+
 class SleepStateConfirmationDialog(QtWidgets.QWidget):
     """Review EEG/pupil disagreements independently of calibration."""
 
@@ -1468,6 +1627,7 @@ class SleepStateConfirmationDialog(QtWidgets.QWidget):
         layout.addWidget(title)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setMaximumWidth(740)
         layout.addWidget(self.summary)
 
         navigation = QHBoxLayout()
@@ -1494,6 +1654,16 @@ class SleepStateConfirmationDialog(QtWidgets.QWidget):
         self.unassigned_button.clicked.connect(lambda: self._decide("unassigned"))
         decisions.addWidget(self.unassigned_button)
         layout.addLayout(decisions)
+
+    def review_complete(self):
+        if not self._indices.size:
+            return True
+        decisions = {
+            int(d.get("epoch_index"))
+            for d in getattr(self.app, "pupil_review_decisions", [])
+            if isinstance(d, dict) and d.get("epoch_index") is not None
+        }
+        return all(int(idx) in decisions for idx in self._indices)
 
     def refresh(self):
         result = getattr(self.app, "pupil_classifier_result", {})
@@ -1564,6 +1734,9 @@ class SleepStateConfirmationDialog(QtWidgets.QWidget):
         idx = self._selected_index()
         if idx is not None and self.app.record_epoch_review_decision(idx, source):
             self._move(1)
+            review_window = self.parent()
+            if hasattr(review_window, "refresh"):
+                review_window.refresh()
 
 
 class NREMPupilReviewDialog(QtWidgets.QDialog):
@@ -2037,6 +2210,7 @@ class VideoAnalysisApp(QMainWindow):
         self._nrem_pupil_review_dialog = None
         self._nrem_pupil_scoring_dialog = None
         self._pupil_addon_review_dialog = None
+        self._sleep_state_review_dialog = None
         self._pupil_video_review_window = None
         self.pupil_nrem_scoring_created = False
         self.pupil_classifier_result = None
@@ -2059,7 +2233,8 @@ class VideoAnalysisApp(QMainWindow):
 
         controlsContainer = QWidget()
         controlsLayout = QVBoxLayout(controlsContainer)
-        controlsLayout.setSpacing(8)
+        controlsLayout.setContentsMargins(4, 4, 4, 4)
+        controlsLayout.setSpacing(4)
 
         # The controls are taller than the available viewport on shorter
         # screens. Keep their natural height and let the user scroll the left
@@ -2081,8 +2256,17 @@ class VideoAnalysisApp(QMainWindow):
         mainLayout.addWidget(controlsScrollArea, 1)
         mainLayout.addWidget(plotsContainer, 4)
 
-        # --- Top input fields (two rows to save width) ---
-        inputRow1 = QHBoxLayout()
+        def add_group(title):
+            group = QtWidgets.QGroupBox(title)
+            group_layout = QtWidgets.QGridLayout(group)
+            group_layout.setContentsMargins(6, 8, 6, 6)
+            group_layout.setHorizontalSpacing(6)
+            group_layout.setVerticalSpacing(3)
+            controlsLayout.addWidget(group)
+            return group_layout
+
+        # --- Data and scoring ---
+        dataLayout = add_group("Data and scoring")
         self.userIdEdit = ClipboardSafeLineEdit()
         self.userIdEdit.setPlaceholderText("Enter User ID")
         try:
@@ -2090,17 +2274,13 @@ class VideoAnalysisApp(QMainWindow):
         except Exception:
             detected_user_id = ""
         self.userIdEdit.setText(detected_user_id or DEFAULT_USER_ID)
-        inputRow1.addWidget(QLabel("User ID:"))
-        inputRow1.addWidget(self.userIdEdit)
-
         self.expIdEdit = ClipboardSafeLineEdit()
         self.expIdEdit.setPlaceholderText("Enter Experiment ID")
         self.expIdEdit.setText(DEFAULT_EXP_ID)
-        inputRow1.addWidget(QLabel("Exp ID:"))
-        inputRow1.addWidget(self.expIdEdit)
-        controlsLayout.addLayout(inputRow1)
-
-        inputRow2 = QHBoxLayout()
+        dataLayout.addWidget(QLabel("User ID:"), 0, 0)
+        dataLayout.addWidget(self.userIdEdit, 0, 1)
+        dataLayout.addWidget(QLabel("Exp ID:"), 0, 2)
+        dataLayout.addWidget(self.expIdEdit, 0, 3)
         self.loadButton = QPushButton("Load Data")
         self.loadButton.clicked.connect(self.loadData)
         self.scoreButton = QPushButton("Run Sleep Scoring")
@@ -2108,27 +2288,23 @@ class VideoAnalysisApp(QMainWindow):
         self.simulationCheck = QCheckBox("Simulated EEG/EMG")
         self.simulationCheck.toggled.connect(self.onSimModeToggled)
         self.simulationLabel = QLabel("")
-        self.simulationLabel.setFixedWidth(140)
+        self.simulationLabel.setFixedWidth(120)
         self.simulationLabel.setStyleSheet("color: gray;")
-        inputRow2.addWidget(self.loadButton)
-        inputRow2.addWidget(self.scoreButton)
-        inputRow2.addWidget(self.simulationCheck)
-        inputRow2.addWidget(self.simulationLabel)
-        controlsLayout.addLayout(inputRow2)
+        dataLayout.addWidget(self.loadButton, 1, 0)
+        dataLayout.addWidget(self.scoreButton, 1, 1)
+        dataLayout.addWidget(self.simulationCheck, 1, 2)
+        dataLayout.addWidget(self.simulationLabel, 1, 3)
 
-        # --- Playback controls ---
-        sliderRow = QHBoxLayout()
+        # --- Timeline, selection, and playback ---
+        timelineLayout = add_group("Timeline and playback")
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setEnabled(False)
         self.slider.valueChanged.connect(self.updateFrame)
-        sliderRow.addWidget(self.slider)
         self.currentStateLabel = QLabel("Sleep state: —")
-        self.currentStateLabel.setMinimumWidth(150)
+        self.currentStateLabel.setMinimumWidth(140)
         self.currentStateLabel.setToolTip("Sleep state associated with the current timeline timestamp")
-        sliderRow.addWidget(self.currentStateLabel)
-        controlsLayout.addLayout(sliderRow)
-
-        selectionRow = QHBoxLayout()
+        timelineLayout.addWidget(self.slider, 0, 0, 1, 3)
+        timelineLayout.addWidget(self.currentStateLabel, 0, 3)
         self.setSelectionStartButton = QPushButton("Set start")
         self.setSelectionStartButton.setEnabled(False)
         self.setSelectionStartButton.setToolTip("Set the selection start at the current timeline position")
@@ -2137,12 +2313,6 @@ class VideoAnalysisApp(QMainWindow):
         self.setSelectionEndButton.setEnabled(False)
         self.setSelectionEndButton.setToolTip("Set the selection end at the current timeline position")
         self.setSelectionEndButton.clicked.connect(self._set_selection_end_from_slider)
-        selectionRow.addWidget(self.setSelectionStartButton)
-        selectionRow.addWidget(self.setSelectionEndButton)
-        selectionRow.addStretch(1)
-        controlsLayout.addLayout(selectionRow)
-
-        playbackRow = QHBoxLayout()
         self.playButton = QPushButton("Play")
         self.playButton.setEnabled(False)
         self.playButton.clicked.connect(self.startPlayback)
@@ -2151,21 +2321,22 @@ class VideoAnalysisApp(QMainWindow):
         self.stopButton.clicked.connect(self.stopPlayback)
         self.frameJumpEdit = QLineEdit()
         self.frameJumpEdit.setPlaceholderText("Time (s)")
-        self.frameJumpEdit.setFixedWidth(90)
+        self.frameJumpEdit.setFixedWidth(82)
         self.frameJumpEdit.setEnabled(False)
         self.frameJumpEdit.returnPressed.connect(self.jumpToTypedFrame)
         self.centerViewBtn = QPushButton("Jump to View Center")
         self.centerViewBtn.setEnabled(False)
         self.centerViewBtn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        playbackRow.addWidget(self.playButton)
-        playbackRow.addWidget(self.stopButton)
-        playbackRow.addWidget(QLabel("Current / Go to:"))
-        playbackRow.addWidget(self.frameJumpEdit)
-        playbackRow.addWidget(self.centerViewBtn)
-        controlsLayout.addLayout(playbackRow)
+        timelineLayout.addWidget(self.setSelectionStartButton, 1, 0)
+        timelineLayout.addWidget(self.setSelectionEndButton, 1, 1)
+        timelineLayout.addWidget(self.playButton, 1, 2)
+        timelineLayout.addWidget(self.stopButton, 1, 3)
+        timelineLayout.addWidget(QLabel("Current / Go to:"), 2, 0)
+        timelineLayout.addWidget(self.frameJumpEdit, 2, 1)
+        timelineLayout.addWidget(self.centerViewBtn, 2, 2, 1, 2)
 
-        # --- Video display (two videos on one row) ---
-        videoLayout = QHBoxLayout()
+        # --- Eye videos ---
+        videoLayout = add_group("Eye videos")
         self.leftVideoLabel = VideoDisplayLabel("left", on_double_click=self.onVideoLabelDoubleClicked)
         self.leftVideoLabel.setText("Left Eye Video")
         self.leftVideoLabel.setFixedSize(240, 120)
@@ -2174,97 +2345,71 @@ class VideoAnalysisApp(QMainWindow):
         self.rightVideoLabel.setText("Right Eye Video")
         self.rightVideoLabel.setFixedSize(240, 120)
         self.rightVideoLabel.setToolTip("Double-click to set/clear zoom crop")
-        videoLayout.addWidget(self.leftVideoLabel)
-        videoLayout.addWidget(self.rightVideoLabel)
-        controlsLayout.addLayout(videoLayout)
-
-        videoOptionsLayout = QHBoxLayout()
+        videoLayout.addWidget(self.leftVideoLabel, 0, 0, 1, 2)
+        videoLayout.addWidget(self.rightVideoLabel, 0, 2, 1, 2)
         self.showVideosCheck = QCheckBox("Show eye videos")
         self.showVideosCheck.setChecked(True)
         self.showVideosCheck.setEnabled(False)
         self.showVideosCheck.toggled.connect(self.onShowVideosToggled)
-        videoOptionsLayout.addWidget(self.showVideosCheck)
-
         self.showOverlayCheck = QCheckBox("Show pupil overlay")
         self.showOverlayCheck.setChecked(True)
         self.showOverlayCheck.setEnabled(False)
         self.showOverlayCheck.toggled.connect(self.onOverlayToggled)
-        videoOptionsLayout.addWidget(self.showOverlayCheck)
-        controlsLayout.addLayout(videoOptionsLayout)
-
-        smoothingRow = QHBoxLayout()
-        smoothingRow.addWidget(QLabel("Motion smoothing (s):"))
         self.motionSmoothSpin = QDoubleSpinBox()
         self.motionSmoothSpin.setRange(0.0, 5.0)
         self.motionSmoothSpin.setSingleStep(0.1)
         self.motionSmoothSpin.setValue(self.motion_smoothing_secs)
-        self.motionSmoothSpin.setFixedWidth(100)
+        self.motionSmoothSpin.setFixedWidth(82)
         self.motionSmoothSpin.valueChanged.connect(self.onMotionSmoothingChanged)
-        smoothingRow.addWidget(self.motionSmoothSpin)
-        smoothingRow.addStretch(1)
-        controlsLayout.addLayout(smoothingRow)
+        videoLayout.addWidget(self.showVideosCheck, 1, 0)
+        videoLayout.addWidget(self.showOverlayCheck, 1, 1)
+        videoLayout.addWidget(QLabel("Motion smoothing (s):"), 1, 2)
+        videoLayout.addWidget(self.motionSmoothSpin, 1, 3)
 
-        # --- Spectrogram saturation + locomotion SD and threshold controls ---
-        satRow = QHBoxLayout()
-        satRow.addWidget(QLabel("Spectrogram saturation (% 0–20 Hz):"))
+        # --- Plot display ---
+        displayLayout = add_group("Plot display")
         self.satPercentEdit = QLineEdit("90")
-        self.satPercentEdit.setFixedWidth(60)
+        self.satPercentEdit.setFixedWidth(55)
         self.satPercentEdit.setEnabled(False)
         self.satPercentEdit.editingFinished.connect(self._on_sat_percent_changed)
-        satRow.addWidget(self.satPercentEdit)
-        controlsLayout.addLayout(satRow)
-
-        lineVisRow1 = QHBoxLayout()
-        lineVisRow1.addWidget(QLabel("Show lines:"))
-        for key, label in [("pupil_left", "Left pupil"), ("pupil_right", "Right pupil"), ("emg", "EMG"), ("wheel", "Wheel"), ("motion", "Motion")]:
+        displayLayout.addWidget(QLabel("Spectrogram saturation (% 0–20 Hz):"), 0, 0)
+        displayLayout.addWidget(self.satPercentEdit, 0, 1)
+        displayLayout.addWidget(QLabel("Locomotion SD (mask):"), 0, 2)
+        self.locSdEdit = QLineEdit("10")
+        self.locSdEdit.setFixedWidth(55)
+        self.locSdEdit.setEnabled(False)
+        self.locSdEdit.editingFinished.connect(self.plotTraces)
+        displayLayout.addWidget(self.locSdEdit, 0, 3)
+        displayLayout.addWidget(QLabel("Show lines:"), 1, 0)
+        for column, (key, label) in enumerate([
+            ("pupil_left", "Left pupil"), ("pupil_right", "Right pupil"),
+            ("emg", "EMG"), ("wheel", "Wheel"), ("motion", "Motion"),
+            ("eeg", "EEG"), ("low_freq", "Low-freq"), ("ratio", "Ratio"), ("state", "State"),
+        ], start=1):
             cb = QCheckBox(label)
             cb.setChecked(True)
             cb.toggled.connect(lambda checked, k=key: self._on_line_visibility_toggled(k, checked))
             self._line_visibility_checkboxes[key] = cb
-            lineVisRow1.addWidget(cb)
-        controlsLayout.addLayout(lineVisRow1)
-
-        lineVisRow2 = QHBoxLayout()
-        for key, label in [("eeg", "EEG"), ("low_freq", "Low-freq"), ("ratio", "Ratio"), ("state", "State")]:
-            cb = QCheckBox(label)
-            cb.setChecked(True)
-            cb.toggled.connect(lambda checked, k=key: self._on_line_visibility_toggled(k, checked))
-            self._line_visibility_checkboxes[key] = cb
-            lineVisRow2.addWidget(cb)
-        controlsLayout.addLayout(lineVisRow2)
-
-        specRangeRow = QHBoxLayout()
+            displayLayout.addWidget(cb, 1 + (column - 1) // 5, 1 + (column - 1) % 5)
         self.specMinLabel = QLabel("Spec min pct: 5.0")
         self.specRangeMinSlider = QSlider(Qt.Orientation.Horizontal)
-        self.specRangeMinSlider.setRange(0, 1000)  # 0.0..100.0 percentile
+        self.specRangeMinSlider.setRange(0, 1000)
         self.specRangeMinSlider.setValue(50)
         self.specRangeMinSlider.setEnabled(False)
         self.specRangeMinSlider.valueChanged.connect(self._on_spec_min_slider_changed)
-        specRangeRow.addWidget(self.specMinLabel)
-        specRangeRow.addWidget(self.specRangeMinSlider)
-        controlsLayout.addLayout(specRangeRow)
-
-        specRangeRow2 = QHBoxLayout()
         self.specMaxLabel = QLabel("Spec max pct: 95.0")
         self.specRangeMaxSlider = QSlider(Qt.Orientation.Horizontal)
-        self.specRangeMaxSlider.setRange(0, 1000)  # 0.0..100.0 percentile
+        self.specRangeMaxSlider.setRange(0, 1000)
         self.specRangeMaxSlider.setValue(950)
         self.specRangeMaxSlider.setEnabled(False)
         self.specRangeMaxSlider.valueChanged.connect(self._on_spec_max_slider_changed)
-        specRangeRow2.addWidget(self.specMaxLabel)
-        specRangeRow2.addWidget(self.specRangeMaxSlider)
-        controlsLayout.addLayout(specRangeRow2)
+        displayLayout.addWidget(self.specMinLabel, 3, 0)
+        displayLayout.addWidget(self.specRangeMinSlider, 3, 1, 1, 4)
+        displayLayout.addWidget(self.specMaxLabel, 4, 0)
+        displayLayout.addWidget(self.specRangeMaxSlider, 4, 1, 1, 4)
 
-        locRow = QHBoxLayout()
-        locRow.addWidget(QLabel("Locomotion SD (mask):"))
-        self.locSdEdit = QLineEdit("10")
-        self.locSdEdit.setFixedWidth(60)
-        self.locSdEdit.setEnabled(False)
-        self.locSdEdit.editingFinished.connect(self.plotTraces)
-        locRow.addStretch(1)
-        controlsLayout.addLayout(locRow)
-
-        modeRow1 = QHBoxLayout()
+        # --- Classification and review ---
+        classificationLayout = add_group("Classification and review")
         self.modeThresholdButton = QRadioButton("Threshold mode")
         self.modeSelectionButton = QRadioButton("Selection mode")
         self.modeGroup = QButtonGroup(self)
@@ -2274,122 +2419,103 @@ class VideoAnalysisApp(QMainWindow):
         self.modeThresholdButton.setEnabled(False)
         self.modeSelectionButton.setEnabled(False)
         self.modeGroup.buttonToggled.connect(self.onModeToggled)
-        modeRow1.addWidget(self.modeThresholdButton)
-        modeRow1.addWidget(self.modeSelectionButton)
-        controlsLayout.addLayout(modeRow1)
-
-        modeRow2 = QHBoxLayout()
         self.autoRescoreCheck = QCheckBox("Auto rescore")
         self.autoRescoreCheck.setEnabled(False)
-        self.autoRescoreCheck.setChecked(False)
-        modeRow2.addWidget(self.autoRescoreCheck)
-
         self.histogramButton = QPushButton("Show distributions")
         self.histogramButton.setEnabled(False)
         self.histogramButton.clicked.connect(self.show_threshold_histogram_dialog)
-        modeRow2.addWidget(self.histogramButton)
-
         self.nremPupilScoringButton = QPushButton("NREM pupil scoring")
         self.nremPupilScoringButton.setEnabled(False)
         self.nremPupilScoringButton.clicked.connect(self.show_nrem_pupil_scoring_dialog)
-        modeRow2.addWidget(self.nremPupilScoringButton)
-
-        self.pupilClassifierButton = QPushButton("Run pupil addon")
+        self.pupilClassifierButton = QPushButton("Run pupil calibration")
         self.pupilClassifierButton.setEnabled(False)
         self.pupilClassifierButton.clicked.connect(self.open_or_run_pupil_addon)
-        modeRow2.addWidget(self.pupilClassifierButton)
-
+        self.sleepStateReviewButton = QPushButton("Sleep-state review")
+        self.sleepStateReviewButton.setEnabled(False)
+        self.sleepStateReviewButton.clicked.connect(self.show_sleep_state_review_dialog)
         self.classificationModeCombo = QComboBox()
         self.classificationModeCombo.addItems(["EEG/EMG", "Pupil-only", "Combined", "Reviewed combined"])
         self.classificationModeCombo.setEnabled(False)
         self.classificationModeCombo.currentIndexChanged.connect(self._on_classification_mode_changed)
-        modeRow2.addWidget(self.classificationModeCombo)
-
         self.revertThresholdsButton = QPushButton("Revert thresholds")
         self.revertThresholdsButton.setEnabled(False)
         self.revertThresholdsButton.clicked.connect(self.revertThresholdsToSaved)
-        modeRow2.addWidget(self.revertThresholdsButton)
+        classificationLayout.addWidget(self.modeThresholdButton, 0, 0)
+        classificationLayout.addWidget(self.modeSelectionButton, 0, 1)
+        classificationLayout.addWidget(self.autoRescoreCheck, 0, 2)
+        for index, widget in enumerate([
+            self.histogramButton, self.nremPupilScoringButton,
+            self.pupilClassifierButton, self.sleepStateReviewButton,
+        ]):
+            widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            classificationLayout.addWidget(
+                widget, 1 + index // 2, 2 * (index % 2), 1, 2
+            )
+        classificationLayout.addWidget(QLabel("Mode:"), 3, 0)
+        classificationLayout.addWidget(self.classificationModeCombo, 3, 1, 1, 2)
+        classificationLayout.addWidget(self.revertThresholdsButton, 3, 3)
 
-        self.saveButton = QPushButton("Save scoring")
-        self.saveButton.setEnabled(False)
-        self.saveButton.clicked.connect(self.saveSleepScoring)
-        controlsLayout.addLayout(modeRow2)
-
-        # --- Delta/Theta band controls ---
-        bandLayout = QHBoxLayout()
-        bandLayout.addWidget(QLabel("Delta band (Hz):"))
+        # --- Scoring parameters ---
+        scoringLayout = add_group("Scoring parameters")
+        scoringLayout.addWidget(QLabel("Delta band (Hz):"), 0, 0)
         self.deltaBandLowEdit = QLineEdit(f"{DEFAULT_DELTA_BAND[0]:.1f}")
-        self.deltaBandLowEdit.setFixedWidth(60)
+        self.deltaBandLowEdit.setFixedWidth(55)
         self.deltaBandLowEdit.setEnabled(False)
         self.deltaBandHighEdit = QLineEdit(f"{DEFAULT_DELTA_BAND[1]:.1f}")
-        self.deltaBandHighEdit.setFixedWidth(60)
+        self.deltaBandHighEdit.setFixedWidth(55)
         self.deltaBandHighEdit.setEnabled(False)
-        bandLayout.addWidget(self.deltaBandLowEdit)
-        bandLayout.addWidget(QLabel("to"))
-        bandLayout.addWidget(self.deltaBandHighEdit)
-
-        bandLayout.addSpacing(20)
-        bandLayout.addWidget(QLabel("Theta band (Hz):"))
+        scoringLayout.addWidget(self.deltaBandLowEdit, 0, 1)
+        scoringLayout.addWidget(QLabel("to"), 0, 2)
+        scoringLayout.addWidget(self.deltaBandHighEdit, 0, 3)
+        scoringLayout.addWidget(QLabel("Theta band (Hz):"), 1, 0)
         self.thetaBandLowEdit = QLineEdit(f"{DEFAULT_THETA_BAND[0]:.1f}")
-        self.thetaBandLowEdit.setFixedWidth(60)
+        self.thetaBandLowEdit.setFixedWidth(55)
         self.thetaBandLowEdit.setEnabled(False)
         self.thetaBandHighEdit = QLineEdit(f"{DEFAULT_THETA_BAND[1]:.1f}")
-        self.thetaBandHighEdit.setFixedWidth(60)
+        self.thetaBandHighEdit.setFixedWidth(55)
         self.thetaBandHighEdit.setEnabled(False)
-        bandLayout.addWidget(self.thetaBandLowEdit)
-        bandLayout.addWidget(QLabel("to"))
-        bandLayout.addWidget(self.thetaBandHighEdit)
-        bandLayout.addSpacing(20)
-        bandLayout.addWidget(QLabel("Low-freq max (Hz):"))
+        scoringLayout.addWidget(self.thetaBandLowEdit, 1, 1)
+        scoringLayout.addWidget(QLabel("to"), 1, 2)
+        scoringLayout.addWidget(self.thetaBandHighEdit, 1, 3)
+        scoringLayout.addWidget(QLabel("Low-freq max (Hz):"), 2, 0)
         self.lowFreqMaxEdit = QLineEdit(f"{DEFAULT_LOW_FREQ_MAX_HZ:.1f}")
-        self.lowFreqMaxEdit.setFixedWidth(60)
+        self.lowFreqMaxEdit.setFixedWidth(55)
         self.lowFreqMaxEdit.setEnabled(False)
-        bandLayout.addWidget(self.lowFreqMaxEdit)
-        controlsLayout.addLayout(bandLayout)
-
-        rulesLayout = QHBoxLayout()
-        rulesLayout.addWidget(QLabel("Min sleep (s):"))
+        scoringLayout.addWidget(self.lowFreqMaxEdit, 2, 1)
+        scoringLayout.addWidget(QLabel("Min sleep (s):"), 2, 2)
         self.minSleepStateEdit = QLineEdit(f"{DEFAULT_MIN_SLEEP_STATE_SEC:.1f}")
-        self.minSleepStateEdit.setFixedWidth(60)
+        self.minSleepStateEdit.setFixedWidth(55)
         self.minSleepStateEdit.editingFinished.connect(self._on_classification_rule_changed)
-        rulesLayout.addWidget(self.minSleepStateEdit)
+        scoringLayout.addWidget(self.minSleepStateEdit, 2, 3)
         self.remOnlyFromNremCheck = QCheckBox("Only allow NREM -> REM")
         self.remOnlyFromNremCheck.setChecked(True)
         self.remOnlyFromNremCheck.toggled.connect(self._on_classification_rule_changed)
-        rulesLayout.addWidget(self.remOnlyFromNremCheck)
-        rulesLayout.addStretch(1)
-        controlsLayout.addLayout(rulesLayout)
+        scoringLayout.addWidget(self.remOnlyFromNremCheck, 3, 0, 1, 4)
 
-        # --- State assignment controls (buttons + shortcuts) ---
-        stateAssignLayout = QHBoxLayout()
-        stateAssignLayout.addWidget(QLabel("Assign state:"))
+        # --- State assignment and thresholds ---
+        stateLayout = add_group("State assignment and thresholds")
+        stateLayout.addWidget(QLabel("Assign state:"), 0, 0)
         self.stateButtonsLayout = QHBoxLayout()
-        stateAssignLayout.addLayout(self.stateButtonsLayout)
-        controlsLayout.addLayout(stateAssignLayout)
+        stateLayout.addLayout(self.stateButtonsLayout, 0, 1, 1, 3)
         self.state_buttons = []
-
         thresholdPanel = QWidget()
         thresholdPanelLayout = QtWidgets.QGridLayout(thresholdPanel)
         thresholdPanelLayout.setContentsMargins(0, 0, 0, 0)
-        thresholdPanelLayout.setHorizontalSpacing(8)
-        thresholdPanelLayout.setVerticalSpacing(4)
+        thresholdPanelLayout.setHorizontalSpacing(6)
+        thresholdPanelLayout.setVerticalSpacing(2)
         thresholdPanelLayout.addWidget(QLabel("Thresholds"), 0, 0, 1, 3)
-
         self.emgThresholdEdit = QLineEdit("")
         self.lowFreqThresholdEdit = QLineEdit("")
         self.ratioThresholdEdit = QLineEdit("")
         self.locomotionThresholdEdit = QLineEdit(f"{DEFAULT_LOCOMOTION_THRESHOLD:.4g}")
         for edit in [
-            self.emgThresholdEdit,
-            self.lowFreqThresholdEdit,
-            self.ratioThresholdEdit,
-            self.locomotionThresholdEdit,
+            self.emgThresholdEdit, self.lowFreqThresholdEdit,
+            self.ratioThresholdEdit, self.locomotionThresholdEdit,
         ]:
-            edit.setFixedWidth(90)
+            edit.setFixedWidth(82)
             edit.setEnabled(False)
             edit.editingFinished.connect(self._on_threshold_text_edit_finished)
         self.locomotionThresholdEdit.setEnabled(True)
-
         self._threshold_revert_buttons = {
             "emg_rms_threshold": QPushButton("Revert"),
             "low_freq_threshold": QPushButton("Revert"),
@@ -2398,24 +2524,18 @@ class VideoAnalysisApp(QMainWindow):
         }
         for key, btn in self._threshold_revert_buttons.items():
             btn.setEnabled(False)
-            btn.setFixedWidth(68)
+            btn.setFixedWidth(62)
             btn.clicked.connect(lambda _, k=key: self._revert_single_threshold(k))
-
-        thresholdPanelLayout.addWidget(QLabel("EMG"), 1, 0)
-        thresholdPanelLayout.addWidget(self.emgThresholdEdit, 1, 1)
-        thresholdPanelLayout.addWidget(self._threshold_revert_buttons["emg_rms_threshold"], 1, 2)
-        thresholdPanelLayout.addWidget(QLabel("Low-freq"), 2, 0)
-        thresholdPanelLayout.addWidget(self.lowFreqThresholdEdit, 2, 1)
-        thresholdPanelLayout.addWidget(self._threshold_revert_buttons["low_freq_threshold"], 2, 2)
-        thresholdPanelLayout.addWidget(QLabel("Theta ratio"), 3, 0)
-        thresholdPanelLayout.addWidget(self.ratioThresholdEdit, 3, 1)
-        thresholdPanelLayout.addWidget(self._threshold_revert_buttons["theta_delta_ratio_threshold"], 3, 2)
-        thresholdPanelLayout.addWidget(QLabel("Locomotion"), 4, 0)
-        thresholdPanelLayout.addWidget(self.locomotionThresholdEdit, 4, 1)
-        thresholdPanelLayout.addWidget(self._threshold_revert_buttons["locomotion_threshold"], 4, 2)
-        self.excludeLocomotionCheck = QCheckBox(
-            "Exclude locomotion epochs from EEG thresholds and plots"
-        )
+        for row, label, edit, key in [
+            (1, "EMG", self.emgThresholdEdit, "emg_rms_threshold"),
+            (2, "Low-freq", self.lowFreqThresholdEdit, "low_freq_threshold"),
+            (3, "Theta ratio", self.ratioThresholdEdit, "theta_delta_ratio_threshold"),
+            (4, "Locomotion", self.locomotionThresholdEdit, "locomotion_threshold"),
+        ]:
+            thresholdPanelLayout.addWidget(QLabel(label), row, 0)
+            thresholdPanelLayout.addWidget(edit, row, 1)
+            thresholdPanelLayout.addWidget(self._threshold_revert_buttons[key], row, 2)
+        self.excludeLocomotionCheck = QCheckBox("Exclude locomotion epochs from EEG thresholds and plots")
         self.excludeLocomotionCheck.setChecked(False)
         self.excludeLocomotionCheck.toggled.connect(self._on_locomotion_mask_toggled)
         thresholdPanelLayout.addWidget(self.excludeLocomotionCheck, 5, 0, 1, 3)
@@ -2423,22 +2543,24 @@ class VideoAnalysisApp(QMainWindow):
         self.excludeBroadbandArtifactCheck.setChecked(False)
         self.excludeBroadbandArtifactCheck.toggled.connect(self._on_broadband_artifact_toggled)
         thresholdPanelLayout.addWidget(self.excludeBroadbandArtifactCheck, 6, 0, 1, 3)
-        controlsLayout.addWidget(thresholdPanel)
+        stateLayout.addWidget(thresholdPanel, 1, 0, 1, 4)
 
-        self.saveButton.setMinimumHeight(44)
+        self.saveButton = QPushButton("Save scoring")
+        self.saveButton.setEnabled(False)
+        self.saveButton.clicked.connect(self.saveSleepScoring)
+        self.saveButton.setMinimumHeight(40)
         self.saveButton.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.saveButton.setStyleSheet(
             "QPushButton { background-color: #2f6fbb; color: white; font-size: 14px; "
-            "font-weight: 600; padding: 10px 12px; }"
+            "font-weight: 600; padding: 8px 10px; }"
             "QPushButton:disabled { background-color: #9bb7d6; color: #f3f3f3; }"
         )
         controlsLayout.addWidget(self.saveButton)
-
         self.rescoreButton = QPushButton("Rescore")
         self.rescoreButton.setEnabled(False)
         self.rescoreButton.clicked.connect(self.onRescoreClicked)
         self.rescoreButton.setStyleSheet(
-            "QPushButton { background-color: #1f9d55; color: white; font-weight: 600; padding: 8px; }"
+            "QPushButton { background-color: #1f9d55; color: white; font-weight: 600; padding: 7px; }"
             "QPushButton:disabled { background-color: #8abf9f; color: #f3f3f3; }"
         )
         self.rescoreButton.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -4834,9 +4956,13 @@ class VideoAnalysisApp(QMainWindow):
         self.nremPupilScoringButton.setEnabled(loaded)
         if hasattr(self, "pupilClassifierButton"):
             self.pupilClassifierButton.setText(
-                "Review pupil addon" if self._has_saved_pupil_calibration() else "Run pupil addon"
+                "Pupil calibration" if self._has_saved_pupil_calibration() else "Run pupil calibration"
             )
             self.pupilClassifierButton.setEnabled(loaded)
+        if hasattr(self, "sleepStateReviewButton"):
+            self.sleepStateReviewButton.setEnabled(
+                loaded and isinstance(self.pupil_classifier_result, dict)
+            )
         if hasattr(self, "classificationModeCombo"):
             self.classificationModeCombo.blockSignals(True)
             mode_index = {"eeg_emg": 0, "pupil_only": 1, "combined": 2, "reviewed_combined": 3}.get(self.classification_mode, 0)
@@ -4982,10 +5108,29 @@ class VideoAnalysisApp(QMainWindow):
         result["combined_disagreement_epoch"] = fusion["disagreement"]
         result["combined_needs_review_epoch"] = fusion["needs_review"]
         result["reviewed_combined_state_epoch"] = fusion["state"].copy()
+        # Reapply epoch-level review decisions after recalculation (for example
+        # after changing calibration cut-offs), while ignoring legacy pupil-bout
+        # decisions that do not carry an epoch index.
+        for decision in self.pupil_review_decisions:
+            if not isinstance(decision, dict) or decision.get("epoch_index") is None:
+                continue
+            review_idx = int(decision["epoch_index"])
+            review_state = decision.get("state", STATE_UNASSIGNED)
+            if 0 <= review_idx < result["reviewed_combined_state_epoch"].size:
+                result["reviewed_combined_state_epoch"][review_idx] = int(review_state)
         if self.state_epoch_t.size and self.state_10hz_t.size:
             combined_10hz = interp1d(self.state_epoch_t, fusion["state"], kind="nearest", bounds_error=False, fill_value=(fusion["state"][0], fusion["state"][-1]))(self.state_10hz_t).astype(np.int8)
             result["combined_state_10hz"] = combined_10hz
-            result["reviewed_combined_state_10hz"] = combined_10hz.copy()
+            result["reviewed_combined_state_10hz"] = interp1d(
+                self.state_epoch_t,
+                result["reviewed_combined_state_epoch"],
+                kind="nearest",
+                bounds_error=False,
+                fill_value=(
+                    result["reviewed_combined_state_epoch"][0],
+                    result["reviewed_combined_state_epoch"][-1],
+                ),
+            )(self.state_10hz_t).astype(np.int8)
         result["pupil_only_confidence_10hz"] = pupil_only["confidence_10hz"]
         result["pupil_only_quality_10hz"] = pupil_only["quality_10hz"]
         result["pupil_wheel_active_10hz"] = pupil_only["wheel_active_10hz"]
@@ -5262,8 +5407,8 @@ class VideoAnalysisApp(QMainWindow):
                 self._state_dirty = True
                 self._update_save_button_state()
             self._last_pupil_calibration_save_count = saved_count
-            if self._pupil_addon_review_dialog is not None:
-                self._pupil_addon_review_dialog.confirmation_panel.refresh()
+            if self._sleep_state_review_dialog is not None:
+                self._sleep_state_review_dialog.refresh()
             return True
         except Exception as exc:
             QMessageBox.warning(self, "Pupil cut-offs", f"Could not apply and save state cut-offs:\n{exc}")
@@ -5399,17 +5544,18 @@ class VideoAnalysisApp(QMainWindow):
         self._pupil_video_review_window.select_bout(exp_id, start_time, end_time)
 
     def show_sleep_state_confirmation_dialog(self):
+        self.show_sleep_state_review_dialog()
+
+    def show_sleep_state_review_dialog(self):
         if not isinstance(self.pupil_classifier_result, dict):
-            QMessageBox.information(self, "Sleep-state confirmation", "Run the pupil addon first.")
+            QMessageBox.information(self, "Sleep-state review", "Run pupil calibration first.")
             return
-        if self._pupil_addon_review_dialog is None:
-            self.show_pupil_addon_review_dialog()
-        dialog = self._pupil_addon_review_dialog
-        dialog.confirmation_panel.refresh()
-        dialog.tabs.setCurrentWidget(dialog.confirmation_panel)
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        if self._sleep_state_review_dialog is None:
+            self._sleep_state_review_dialog = SleepStateReviewDialog(self)
+        self._sleep_state_review_dialog.refresh()
+        self._sleep_state_review_dialog.show()
+        self._sleep_state_review_dialog.raise_()
+        self._sleep_state_review_dialog.activateWindow()
 
     def show_pupil_addon_review_dialog(self):
         if not isinstance(self.pupil_classifier_result, dict):
@@ -5446,7 +5592,6 @@ class VideoAnalysisApp(QMainWindow):
         if self._pupil_addon_review_dialog is None:
             self._pupil_addon_review_dialog = PupilAddonReviewDialog(self)
         self._pupil_addon_review_dialog.refresh()
-        self._pupil_addon_review_dialog.confirmation_panel.refresh()
         self._pupil_addon_review_dialog.show()
         self._pupil_addon_review_dialog.raise_()
         self._pupil_addon_review_dialog.activateWindow()
@@ -5501,14 +5646,51 @@ class VideoAnalysisApp(QMainWindow):
         self._update_save_button_state()
         return True
 
+    def _pan_graphs_to_time(self, timestamp):
+        """Move all main-viewer graphs while preserving their current zoom."""
+        axes = list(getattr(self.figure, "axes", []))
+        if not axes:
+            return
+        finite_times = np.asarray(self.emg_rms_10hz_t, dtype=float)
+        if finite_times.size == 0:
+            finite_times = np.asarray(getattr(self, "epoch_t", []), dtype=float)
+        finite_times = finite_times[np.isfinite(finite_times)]
+        if finite_times.size == 0:
+            return
+        data_min, data_max = float(np.min(finite_times)), float(np.max(finite_times))
+        target = float(timestamp)
+        for ax in axes:
+            try:
+                current = np.asarray(ax.get_xlim(), dtype=float)
+                if current.size != 2 or not np.all(np.isfinite(current)):
+                    continue
+                reverse = bool(current[1] < current[0])
+                left, right = (float(current[1]), float(current[0])) if reverse else (float(current[0]), float(current[1]))
+                span = right - left
+                if not np.isfinite(span) or span <= 0:
+                    continue
+                data_span = data_max - data_min
+                if data_span <= span:
+                    new_left, new_right = data_min, data_max
+                else:
+                    new_left = target - span / 2.0
+                    new_left = min(max(new_left, data_min), data_max - span)
+                    new_right = new_left + span
+                ax.set_xlim((new_right, new_left) if reverse else (new_left, new_right))
+            except Exception:
+                continue
+        self.canvas.draw_idle()
+
     def show_review_epoch(self, timestamp):
         if not self.loaded or self.emg_rms_10hz_t.size == 0:
             return
-        idx = int(np.argmin(np.abs(self.emg_rms_10hz_t - float(timestamp))))
+        timestamp = float(timestamp)
+        idx = int(np.argmin(np.abs(self.emg_rms_10hz_t - timestamp)))
         self.slider.setValue(max(0, min(idx, self.total_frames - 1)))
         self.updateFrame()
+        self._pan_graphs_to_time(timestamp)
 
-    def record_epoch_review_decision(self, epoch_index, source):
+    def record_epoch_review_decision(self, epoch_index, source, state=None):
         result = self.pupil_classifier_result
         if not isinstance(result, dict):
             return False
@@ -5519,6 +5701,11 @@ class VideoAnalysisApp(QMainWindow):
         if idx < 0 or idx >= combined.size or idx >= eeg.size or idx >= pupil.size:
             return False
         values = {"eeg": int(eeg[idx]), "pupil": int(pupil[idx]), "unassigned": STATE_UNASSIGNED}
+        if source == "manual":
+            valid_states = {STATE_ACTIVE_WAKE, STATE_QUIET_WAKE, STATE_NREM, STATE_REM}
+            if state is None or int(state) not in valid_states:
+                return False
+            values[source] = int(state)
         if source not in values:
             return False
         combined[idx] = values[source]

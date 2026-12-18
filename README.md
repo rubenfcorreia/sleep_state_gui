@@ -93,7 +93,7 @@ python sleep_state_gui.py
 
 ### Pupil-assisted sleep addon
 
-- Click **Run pupil addon** after loading sleep scoring data to calculate radius-based pupil evidence without changing the canonical EEG/EMG labels.
+- Click **Run pupil calibration** after loading sleep scoring data to calculate radius-based pupil evidence without changing the canonical EEG/EMG labels.
 - Left/right radii are averaged when both are valid, with one-eye fallback. Missing, occluded, tracking-failure, and out-of-range samples are retained in the saved quality mask.
 - Pupil velocity is calculated only across adjacent valid eye frames.
 - REM support requires small pupil radius, compatible pupil velocity, sleep-state context, and persistence for at least min_sleep_state_sec; velocity alone never creates REM.
@@ -103,10 +103,9 @@ python sleep_state_gui.py
 - Invalid pupil data never imply wake or sleep. Existing EEG/EMG labels remain the fallback.
 - Results are saved under pupil_classifier, including radius, velocity, quality, confidence, movement evidence, disagreement, calibration, and replacement-preview arrays. Movement evidence is stored separately for wheel-active, face-motion, and combined movement flags.
 
-#### Pupil addon calibration
+#### Pupil calibration
 
-- The addon uses two tabs in one window: **Calibration** and **Sleep-state confirmation**.
-- The window automatically resizes to the active tab: the calibration tab uses the larger plotting layout, while the confirmation tab uses a compact review layout.
+- **Run pupil calibration** calculates radius-based pupil evidence. After calibration exists, the button becomes **Pupil calibration** and opens the calibration window.
 - Calibration controls include pooled state cut-offs for REM, NREM, and quiet wake. **Apply** saves the shared cut-offs to all selected calibration ExpIDs and refreshes the pupil and combined results; **Reset** restores the calculated values.
 - Cut-off examples are pooled across all selected calibration ExpIDs. They are selected by pupil radius relative to the selected cut-off:
   - **Smaller radius than cut-off** uses valid samples with radius < cut-off.
@@ -114,20 +113,22 @@ python sleep_state_gui.py
 - The examples are not temporal before/after samples. Each card shows the corresponding single eye frame, pooled radius, ExpID, timestamp, source state, and selected eye.
 - The selected ExpID changes only the individual radius trace; it does not restrict the pooled examples.
 
-#### Sleep-state confirmation
+#### Sleep-state review
 
-- The confirmation tab reviews EEG/pupil disagreements on 10-second epochs.
-- It shows EEG, pupil, current combined state, review status, and pupil movement sources (wheel, face motion, or none).
-- **Show in main viewer** moves the main timeline to the selected epoch.
+- **Sleep-state review** is a separate button from **Pupil calibration** and opens a compact review window with **Disagreements** and **Unassigned states** tabs.
+- The Disagreements tab reviews EEG/pupil conflicts on 10-second epochs. It shows EEG, pupil, current combined state, review status, and pupil movement sources (wheel, face motion, or none).
+- **Show in main viewer** moves the main timeline and graphs to the selected epoch while preserving the current zoom.
 - **Keep EEG**, **Keep pupil**, and **Set unassigned** update the reviewed combined classification and automatically advance to the next disagreement.
-- The confirmation tab is separate from calibration; the obsolete REM-candidate navigation/confirmation section is no longer part of the calibration workflow.
+- The Unassigned states tab is unlocked only after every disagreement has a decision. It then lists all epochs whose reviewed combined state is unassigned, including epochs deliberately set unassigned during disagreement review.
+- Unassigned review shows the EEG state, pupil state, current state, and pupil unassigned reason. It supports **Use EEG**, **Use pupil**, manual **REM**, **NREM**, **Quiet wake**, **Active wake**, and **Keep unassigned** decisions, with automatic advance after each decision.
+- Decisions are persisted per epoch with their selected source and final state. The obsolete REM-candidate navigation/confirmation section is no longer part of the calibration workflow.
 
 #### Classification modes
 
 - Available modes are **EEG/EMG**, **Pupil-only**, **Combined**, and **Reviewed combined**.
 - **Pupil-only** applies pupil classifications explicitly and archives the prior EEG/EMG arrays for restoration.
 - **Combined** accepts epochs where EEG/EMG and pupil agree and marks conflicts for review. Missing or unassigned EEG/pupil states remain unassigned rather than being treated as agreement.
-- **Reviewed combined** applies the decisions made in the confirmation tab. Decisions are persisted per epoch with their selected source (EEG, pupil, or unassigned).
+- **Reviewed combined** applies the decisions made in Sleep-state review. Decisions are persisted per epoch with their selected source (EEG, pupil, manual, or unassigned) and final state.
 - Without a trusted REM reference, pupil-only scoring does not assign REM; ambiguous periods use state -1 with an unassigned reason.
 
 ### Spectrogram display controls
