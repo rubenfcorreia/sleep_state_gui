@@ -554,6 +554,22 @@ def combine_epoch_states(eeg_state, pupil_state):
             "disagreement": disagreement, "needs_review": combined == PUPIL_UNKNOWN}
 
 
+def apply_epoch_review_decisions(state_epoch, review_decisions):
+    """Overlay persisted epoch-level review decisions on a state array."""
+    state = np.asarray(state_epoch, dtype=np.int8).copy()
+    for decision in review_decisions or []:
+        if not isinstance(decision, dict) or decision.get("epoch_index") is None:
+            continue
+        try:
+            index = int(decision["epoch_index"])
+            value = int(decision.get("state", PUPIL_UNKNOWN))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= index < state.size:
+            state[index] = value
+    return state
+
+
 def classify_pupil_only(
     eye_times,
     left_radius,

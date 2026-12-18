@@ -2,6 +2,7 @@ import sys
 import os
 import getpass
 import pickle
+import copy
 import shutil
 import time
 import tempfile
@@ -66,6 +67,7 @@ from pupil_sleep_classifier import (
     apply_rem_threshold,
     apply_state_cutoffs,
     combine_epoch_states,
+    apply_epoch_review_decisions,
     PUPIL_ACTIVE_WAKE,
     PUPIL_QUIET_WAKE,
     PUPIL_NREM,
@@ -3004,6 +3006,18 @@ class VideoAnalysisApp(QMainWindow):
             if isinstance(self.pupil_classifier_result, dict)
             else []
         )
+        if self.eeg_emg_state_epoch is None and isinstance(self.pupil_classifier_result, dict):
+            nested_eeg = self.pupil_classifier_result.get("eeg_state_epoch")
+            if nested_eeg is not None:
+                self.eeg_emg_state_epoch = np.asarray(nested_eeg, dtype=np.int8).copy()
+                self.eeg_emg_state_10hz = interp1d(
+                    self.state_epoch_t,
+                    self.eeg_emg_state_epoch,
+                    kind="nearest",
+                    bounds_error=False,
+                    fill_value=(self.eeg_emg_state_epoch[0], self.eeg_emg_state_epoch[-1]),
+                )(self.state_10hz_t).astype(np.int8)
+
         if self.pupil_nrem_diameter.size not in (0, self.eye_frame_times.size):
             self.pupil_nrem_diameter = np.array([], dtype=float)
         if self.pupil_nrem_category.size not in (0, self.eye_frame_times.size):
@@ -3319,6 +3333,13 @@ class VideoAnalysisApp(QMainWindow):
         return False
 
     def _run_full_rescore_with_new_bands(self, delta_band, theta_band, low_freq_max_hz):
+        previous_mode = self.classification_mode
+        previous_pupil_result = (
+            copy.deepcopy(self.pupil_classifier_result)
+            if isinstance(self.pupil_classifier_result, dict)
+            else None
+        )
+        previous_review_decisions = copy.deepcopy(self.pupil_review_decisions)
         sleep_state = self._run_sleep_scoring_for_current_ids(
             delta_band=delta_band,
             theta_band=theta_band,
@@ -3329,6 +3350,11 @@ class VideoAnalysisApp(QMainWindow):
             return
         sleep_state_path = self._sleep_state_path()
         self._populate_from_sleep_state(sleep_state, sleep_state_path)
+        if previous_pupil_result is not None:
+            self.pupil_classifier_result = previous_pupil_result
+            self.pupil_review_decisions = previous_review_decisions
+            self.classification_mode = previous_mode
+            self._apply_rescored_eeg_state(sleep_state["state_epoch"])
         self._state_dirty = True
         self._update_save_button_state()
         QMessageBox.information(
@@ -4383,21 +4409,79 @@ class VideoAnalysisApp(QMainWindow):
             QMessageBox.critical(self, "Rescore error", f"Error during rescoring:\n{exc}")
             return
 
-        self.state_epoch = state_epoch.astype(np.int8)
-
-        interp = interp1d(
-            self.epoch_t,
-            self.state_epoch,
-            kind="nearest",
-            bounds_error=False,
-            fill_value=(self.state_epoch[0], self.state_epoch[-1]),
-        )
-        self.state_10hz = interp(self.state_10hz_t).astype(np.int8)
+        self._apply_rescored_eeg_state(state_epoch)
 
         self._state_dirty = True
         self._sync_threshold_widgets_to_values()
         self._update_state_axis_only()
         self._update_save_button_state()
+
+    def _apply_rescored_eeg_state(self, state_epoch):
+        """Update EEG/EMG state and rebuild the currently selected display mode."""
+        eeg_epoch = np.asarray(state_epoch, dtype=np.int8).copy()
+        eeg_10hz = interp1d(
+            self.epoch_t,
+            eeg_epoch,
+            kind="nearest",
+            bounds_error=False,
+            fill_value=(eeg_epoch[0], eeg_epoch[-1]),
+        )(self.state_10hz_t).astype(np.int8)
+        self.eeg_emg_state_epoch = eeg_epoch.copy()
+        self.eeg_emg_state_10hz = eeg_10hz.copy()
+
+        result = self.pupil_classifier_result
+        if not isinstance(result, dict):
+            self.state_epoch = eeg_epoch
+            self.state_10hz = eeg_10hz
+            self.classification_mode = "eeg_emg"
+            return
+
+        result["eeg_state_epoch"] = eeg_epoch.copy()
+        pupil_epoch = result.get("pupil_only_state_epoch")
+        if pupil_epoch is None:
+            self.state_epoch = eeg_epoch
+            self.state_10hz = eeg_10hz
+            self.classification_mode = "eeg_emg"
+            return
+
+        pupil_epoch = np.asarray(pupil_epoch, dtype=np.int8)
+        fusion = combine_epoch_states(eeg_epoch, pupil_epoch)
+        combined_epoch = np.asarray(fusion["state"], dtype=np.int8)
+        reviewed_epoch = apply_epoch_review_decisions(
+            combined_epoch,
+            self.pupil_review_decisions,
+        )
+        result["combined_state_epoch"] = combined_epoch.copy()
+        result["combined_disagreement_epoch"] = np.asarray(fusion["disagreement"], dtype=bool)
+        result["combined_needs_review_epoch"] = np.asarray(fusion["needs_review"], dtype=bool)
+        result["reviewed_combined_state_epoch"] = reviewed_epoch.copy()
+        result["combined_state_10hz"] = interp1d(
+            self.epoch_t,
+            combined_epoch,
+            kind="nearest",
+            bounds_error=False,
+            fill_value=(combined_epoch[0], combined_epoch[-1]),
+        )(self.state_10hz_t).astype(np.int8)
+        result["reviewed_combined_state_10hz"] = interp1d(
+            self.epoch_t,
+            reviewed_epoch,
+            kind="nearest",
+            bounds_error=False,
+            fill_value=(reviewed_epoch[0], reviewed_epoch[-1]),
+        )(self.state_10hz_t).astype(np.int8)
+
+        if self.classification_mode == "pupil_only":
+            return
+        if self.classification_mode == "combined":
+            self.state_epoch = combined_epoch
+            self.state_10hz = result["combined_state_10hz"].copy()
+        elif self.classification_mode == "reviewed_combined":
+            self.state_epoch = reviewed_epoch
+            self.state_10hz = result["reviewed_combined_state_10hz"].copy()
+        else:
+            self.state_epoch = eeg_epoch
+            self.state_10hz = eeg_10hz
+            self.classification_mode = "eeg_emg"
 
     def onRescoreClicked(self):
         if not self.loaded:
@@ -5111,13 +5195,10 @@ class VideoAnalysisApp(QMainWindow):
         # Reapply epoch-level review decisions after recalculation (for example
         # after changing calibration cut-offs), while ignoring legacy pupil-bout
         # decisions that do not carry an epoch index.
-        for decision in self.pupil_review_decisions:
-            if not isinstance(decision, dict) or decision.get("epoch_index") is None:
-                continue
-            review_idx = int(decision["epoch_index"])
-            review_state = decision.get("state", STATE_UNASSIGNED)
-            if 0 <= review_idx < result["reviewed_combined_state_epoch"].size:
-                result["reviewed_combined_state_epoch"][review_idx] = int(review_state)
+        result["reviewed_combined_state_epoch"] = apply_epoch_review_decisions(
+            result["reviewed_combined_state_epoch"],
+            self.pupil_review_decisions,
+        )
         if self.state_epoch_t.size and self.state_10hz_t.size:
             combined_10hz = interp1d(self.state_epoch_t, fusion["state"], kind="nearest", bounds_error=False, fill_value=(fusion["state"][0], fusion["state"][-1]))(self.state_10hz_t).astype(np.int8)
             result["combined_state_10hz"] = combined_10hz
@@ -5935,15 +6016,58 @@ class VideoAnalysisApp(QMainWindow):
                     exclude_locomotion_epochs=bool(self.exclude_locomotion_epochs),
                     exclude_broadband_artifacts=bool(self.exclude_broadband_artifacts),
                 )
-                state["state_epoch"] = np.asarray(state_epoch, dtype=np.int8)
+                eeg_epoch = np.asarray(state_epoch, dtype=np.int8)
                 state["state_epoch_t"] = np.asarray(source["state_epoch_t"], dtype=np.float64)
+                state["state_10hz_t"] = np.asarray(source["state_10hz_t"], dtype=np.float64)
+                state["eeg_emg_state_epoch"] = eeg_epoch.copy()
+                eeg_interp = interp1d(
+                    state["state_epoch_t"], eeg_epoch, kind="nearest",
+                    bounds_error=False,
+                    fill_value=(eeg_epoch[0], eeg_epoch[-1]),
+                )
+                state["eeg_emg_state_10hz"] = eeg_interp(state["state_10hz_t"]).astype(np.int8)
+
+                classifier = state.get("pupil_classifier")
+                mode = str(state.get("classification_mode", "eeg_emg"))
+                display_epoch = eeg_epoch
+                if isinstance(classifier, dict) and classifier.get("pupil_only_state_epoch") is not None:
+                    classifier = dict(classifier)
+                    pupil_epoch = np.asarray(classifier["pupil_only_state_epoch"], dtype=np.int8)
+                    fusion = combine_epoch_states(eeg_epoch, pupil_epoch)
+                    combined_epoch = np.asarray(fusion["state"], dtype=np.int8)
+                    reviewed_epoch = apply_epoch_review_decisions(
+                        combined_epoch,
+                        classifier.get("review_decisions", []),
+                    )
+                    classifier["eeg_state_epoch"] = eeg_epoch.copy()
+                    classifier["combined_state_epoch"] = combined_epoch.copy()
+                    classifier["combined_disagreement_epoch"] = np.asarray(fusion["disagreement"], dtype=bool)
+                    classifier["combined_needs_review_epoch"] = np.asarray(fusion["needs_review"], dtype=bool)
+                    classifier["reviewed_combined_state_epoch"] = reviewed_epoch.copy()
+                    classifier["combined_state_10hz"] = interp1d(
+                        state["state_epoch_t"], combined_epoch, kind="nearest",
+                        bounds_error=False,
+                        fill_value=(combined_epoch[0], combined_epoch[-1]),
+                    )(state["state_10hz_t"]).astype(np.int8)
+                    classifier["reviewed_combined_state_10hz"] = interp1d(
+                        state["state_epoch_t"], reviewed_epoch, kind="nearest",
+                        bounds_error=False,
+                        fill_value=(reviewed_epoch[0], reviewed_epoch[-1]),
+                    )(state["state_10hz_t"]).astype(np.int8)
+                    state["pupil_classifier"] = classifier
+                    if mode == "combined":
+                        display_epoch = combined_epoch
+                    elif mode == "reviewed_combined":
+                        display_epoch = reviewed_epoch
+                    elif mode == "pupil_only":
+                        display_epoch = np.asarray(source["state_epoch"], dtype=np.int8)
+                state["state_epoch"] = np.asarray(display_epoch, dtype=np.int8)
                 interp = interp1d(
                     state["state_epoch_t"], state["state_epoch"], kind="nearest",
                     bounds_error=False,
                     fill_value=(state["state_epoch"][0], state["state_epoch"][-1]),
                 )
-                state["state_10hz"] = interp(np.asarray(source["state_10hz_t"], dtype=float)).astype(np.int8)
-                state["state_10hz_t"] = np.asarray(source["state_10hz_t"], dtype=np.float64)
+                state["state_10hz"] = interp(state["state_10hz_t"]).astype(np.int8)
                 updated_states.append(state)
 
             for path, state in zip(source_paths, updated_states):

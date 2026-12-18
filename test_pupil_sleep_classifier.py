@@ -13,6 +13,7 @@ from pupil_sleep_classifier import (
     apply_radius_cutoffs,
     apply_rem_threshold,
     combine_epoch_states,
+    apply_epoch_review_decisions,
 )
 
 
@@ -23,6 +24,19 @@ class PupilSleepClassifierTests(unittest.TestCase):
         np.testing.assert_array_equal(result["agreement"], [True, False, True, False])
         np.testing.assert_array_equal(result["disagreement"], [False, True, False, False])
         np.testing.assert_array_equal(result["needs_review"], [False, True, False, True])
+
+    def test_epoch_review_decisions_override_recomputed_states(self):
+        base = np.array([0, 2, 1, 3], dtype=np.int8)
+        decisions = [
+            {"epoch_index": 1, "state": 1},
+            {"epoch_index": 3, "state": -1},
+            {"epoch_index": 99, "state": 2},
+        ]
+        np.testing.assert_array_equal(
+            apply_epoch_review_decisions(base, decisions),
+            [0, 1, 1, -1],
+        )
+        np.testing.assert_array_equal(base, [0, 2, 1, 3])
 
     def test_combines_two_eyes_and_falls_back_to_one_eye(self):
         times = np.arange(4, dtype=float)
